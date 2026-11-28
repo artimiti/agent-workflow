@@ -240,7 +240,40 @@ export function recoveryNotice(dir, core, now = Date.now()) {
   }
 }
 
-/** Продление своих захватов: пока сессия пишет — 3 ч отсчитываются заново. */
+/**
+ * Согласие на опасное действие: только последнее сообщение пользователя, с учётом
+ * отрицания и привязкой к конкретной команде. Сообщения модели и старые разрешения
+ * не считаются.
+ */
+export function userConsent(messages, actionText) {
+  const norm = (s) => String(s || "").replace(/\s+/g, " ").toLowerCase().trim()
+  let lastUser = ""
+  for (const m of Array.isArray(messages) ? messages : []) {
+    const role = String((m && (m.role ?? m.info?.role ?? m.author?.role)) || "").toLowerCase()
+    if (role !== "user") continue
+    const parts = m && Array.isArray(m.parts) ? m.parts.map((p) => p && (p.text ?? p.content) || "").join(" ") : ""
+    lastUser = String((m && (m.text ?? m.content)) || parts || "")
+  }
+  if (!lastUser) return false
+  const said = norm(lastUser)
+  if (/(?:^|\s)(не\s+(?:разреша|подтвержда|одобря|согласен)|нельзя|запреща)/.test(said)) return false
+  if (!/(разреша|подтвержда|одобря|согласен)/.test(said)) return false
+  const action = norm(actionText)
+  if (!action) return false
+  const words = action.match(/[a-z][a-z-]*/g) || []
+  const key = words.slice(0, 3)
+  return Boolean(key.length) && key.every((w) => said.includes(w))
+}
+
+/** Номера задач со статусом «В РАБОТЕ» — источник для продления захвата без памяти плагина. */
+export function workingTaskNumbers(tasksMd) {
+  return openTaskRows(tasksMd)
+    .filter((row) => /\|\s*В РАБОТЕ/.test(row))
+    .map((row) => Number(String(row.split("|")[1] || "").trim()))
+    .filter((n) => Number.isInteger(n) && n > 0)
+}
+
+/** Продление захватов: пока сессия пишет/работает — 3 ч отсчитываются заново. */
 export function refreshClaims(dir, tasks, sessionID, now = Date.now()) {
   for (const task of tasks) {
     const p = path.join(dir, "workflow", "claims", `${task}.json`)
@@ -436,8 +469,9 @@ export default {
 
         heartbeat(dir, sessionID, oneLine(text))
 
-        // Свои захваты (protocol claim N из этой сессии) продлеваются на каждом сообщении
-        if (s.claims && s.claims.size) refreshClaims(dir, s.claims, sessionID)
+        // Продлеваем захваты задач «В РАБОТЕ» по файлам, а не по памяти плагина:
+        // после перезапуска OpenCode внутренний список сессии пуст.
+        refreshClaims(dir, workingTaskNumbers(readText(path.join(dir, "workflow", "TASKS.md"))), sessionID)
 
         // Контроль журнала: были правки файлов, а LOG.md не обновлён после них
         const logMtime = mtimeMs(path.join(dir, "workflow", "LOG.md"))
@@ -508,6 +542,9 @@ export default {
           if (done) s.claims.delete(Number(done[1]))
         }
 
+        // Длительная автономная работа без новых сообщений тоже продлевает захват.
+        refreshClaims(dir, workingTaskNumbers(readText(path.join(dir, "workflow", "TASKS.md"))), sessionID)
+
         const target = touchedTarget(event.tool, event.input)
         if (!target || PROTOCOL_FILES.test(target)) return
         s.touches.push(target)
@@ -519,7 +556,6 @@ export default {
     // --- 5. Гвард опасных команд ---
     const DANGEROUS =
       /\b(dnf|yum|apt|apt-get)\s+(install|remove|update|upgrade|autoremove)\b|\bshutdown\b|\breboot\b|rm\s+(-[a-z]*r[a-z]*f|--no-preserve-root)|\bdd\s+if=|chmod\s+-R\s+777|chown\s+-R|DROP\s+(DATABASE|TABLE)\b|TRUNCATE\s+TABLE\b|migrate:fresh|\bmkfs\b/i
-    const CONSENT = /(разреша|подтвержда|одобря|согласен)/i
 
     await reg("permission.evaluate", () =>
       ctx.permission.hook("evaluate", async (event) => {
@@ -530,11 +566,7 @@ export default {
         if (!DANGEROUS.test(text)) return
         try {
           const msgs = await ctx.session.context({ sessionID: event.sessionID })
-          const tail = msgs
-            .slice(-12)
-            .map((m) => JSON.stringify(m))
-            .join(" ")
-          if (CONSENT.test(tail)) return // пользователь уже разрешил — действуют обычные правила (ask/allow)
+          if (userConsent(msgs, text)) return // явное согласие пользователя на это действие
         } catch {
           // не смогли прочитать транскрипт — блокируем по умолчанию
         }

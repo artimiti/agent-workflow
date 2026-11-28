@@ -188,20 +188,41 @@ function writeJsonNew(p, data) {
 /** Сон без зависимостей: Atomics.wait ждёт в ядре, не занимая CPU и не требуя таймеров. */
 const sleepMs = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
 
+export const LOCK_OWNER_FILE = "owner.json"
+const lockToken = () => `${process.pid}.${randomBytes(6).toString("hex")}`
+
+function readLockOwner(lockDir) {
+  try {
+    return readJson(path.join(lockDir, LOCK_OWNER_FILE))
+  } catch {
+    return null
+  }
+}
+
+function lockTimeout(wait) {
+  return new ProtocolError(
+    `не дождался блокировки ${LOCK_PATH}: другая команда протокола ещё работает ` +
+      `(ждал ${wait} мс).\nПовтори команду через пару секунд.`,
+  )
+}
+
 /**
- * Выполнить изменяющую команду под межпроцессной блокировкой.
- * Блокировка — каталог workflow/.protocol.lock: `mkdir` атомарен и в Windows, и в POSIX,
- * поэтому из двух одновременных команд внутрь входит ровно одна.
- * Брошенную блокировку (процесс убили) снимаем по возрасту: mtime старше LOCK_TTL_MS.
+ * Блокировка — каталог с файлом владельца. Просроченную блокировку сначала atomically
+ * переименовываем в уникальный карантин и только потом перепроверяем возраст: если
+ * владелец успел обновить блокировку, она возвращается на место. Так процесс не
+ * удаляет чужую или заново созданную блокировку. Освобождаем только свою.
  */
 function withLock(root, fn) {
   const lockDir = path.join(root, LOCK_PATH)
   mkdirSync(path.dirname(lockDir), { recursive: true })
   const wait = lockWaitMs()
   const deadline = Date.now() + wait
+  const token = lockToken()
   for (;;) {
+    if (Date.now() >= deadline) throw lockTimeout(wait)
     try {
       mkdirSync(lockDir)
+      writeJsonNew(path.join(lockDir, LOCK_OWNER_FILE), { token, pid: process.pid, createdAt: nowIso() })
       break
     } catch (err) {
       if (err.code !== "EEXIST") throw err
@@ -212,30 +233,45 @@ function withLock(root, fn) {
     } catch {
       continue // каталог успели снять — пробуем снова
     }
-    if (Date.now() - mtime > LOCK_TTL_MS) {
-      // Процесс умер, не сняв блокировку: убираем и заходим.
-      try {
-        rmSync(lockDir, { recursive: true, force: true })
-      } catch {
-        // уже сняли — не мешает
-      }
+    if (Date.now() - mtime <= LOCK_TTL_MS) {
+      sleepMs(LOCK_STEP_MS)
       continue
     }
-    if (Date.now() >= deadline) {
-      throw new ProtocolError(
-        `не дождался блокировки ${LOCK_PATH}: другая команда протокола ещё работает ` +
-          `(ждал ${wait} мс).\nПовтори команду через пару секунд.`,
-      )
+    const stale = `${lockDir}.stale.${process.pid}.${Date.now().toString(36)}.${randomBytes(4).toString("hex")}`
+    try {
+      renameSync(lockDir, stale)
+    } catch {
+      continue // кто-то уже снял или переименовал — пробуем снова
     }
-    sleepMs(LOCK_STEP_MS)
+    let staleMtime = 0
+    try {
+      staleMtime = statSync(stale).mtimeMs
+    } catch {
+      continue
+    }
+    if (Date.now() - staleMtime <= LOCK_TTL_MS) {
+      // Под переименование попала свежая блокировка: вернуть и подождать.
+      try {
+        renameSync(stale, lockDir)
+      } catch {
+        // на месте уже новая блокировка — не трогаем её
+      }
+      sleepMs(LOCK_STEP_MS)
+      continue
+    }
+    rmSync(stale, { recursive: true, force: true })
   }
   try {
     return fn()
   } finally {
-    try {
-      rmSync(lockDir, { recursive: true, force: true })
-    } catch {
-      // уборка не должна подменять результат команды
+    // Освобождаем только ту блокировку, которой владеем.
+    const owner = readLockOwner(lockDir)
+    if (owner && owner.token === token) {
+      try {
+        rmSync(lockDir, { recursive: true, force: true })
+      } catch {
+        // уборка не должна подменять результат команды
+      }
     }
   }
 }
@@ -867,27 +903,29 @@ export function publishNew(root, task, checkpoint, io = {}) {
       fsyncDir(dir)
       return { checkpoint: cp, path: final, unsafe: false }
     } catch (err) {
-      if ((err.code === "ENOSYS" || err.code === "EXDEV") && allowUnsafe) {
+      const unsupported = ["ENOSYS", "EXDEV", "EOPNOTSUPP", "ENOTSUP"].includes(err.code)
+      if (unsupported && allowUnsafe) {
         return unsafePublish(root, task, cp, tmp, rename, exists, random, dir)
       }
       try {
         unlinkSync(tmp)
       } catch {}
+      // Новый id нужен только при коллизии имени.
       if (err.code === "EEXIST") {
         cp = { ...cp, id: makeCheckpointId(now, random()) }
         continue
       }
-      if (err.code === "ENOSYS" || err.code === "EXDEV") {
+      if (unsupported) {
         throw new ProtocolError(
-          `${CHECKPOINT_FS_NO_HARDLINK}: файловая система не поддерживает hard links ` +
-            `(NTFS/ReFS обязателен). Перенесите проект или явно включите ` +
-            `CHECKPOINT_ALLOW_UNSAFE_RENAME=1.`,
+          `${CHECKPOINT_FS_NO_HARDLINK}: файловая система не поддерживает создание hard links ` +
+            `(${err.code}). Перенесите проект на файловую систему с поддержкой hard links ` +
+            `или явно включите CHECKPOINT_ALLOW_UNSAFE_RENAME=1 (без гарантии атомарности).`,
         )
       }
       if (err.code === "EPERM" || err.code === "EBUSY") {
         if (attempt < 2) {
-          cp = { ...cp, id: makeCheckpointId(now, random()) }
-          continue
+          sleepMs(LOCK_STEP_MS)
+          continue // тот же id: ошибка не связана с коллизией имени
         }
         throw new ProtocolError(
           `не удалось опубликовать checkpoint после 3 попыток (${err.code}); ` +
@@ -1220,6 +1258,7 @@ export function writeRecovery(root, task, data) {
     note: cleanField(data.note || "", 600, "note"),
     cancel: data.cancel || null,
     completedEarly: data.completedEarly || null,
+    owner: data.owner || null,
   }
   writeJson(recoveryPath(root, task), rec)
   return rec
@@ -1227,8 +1266,8 @@ export function writeRecovery(root, task, data) {
 
 /**
  * Состояние задачи: none / needs_decision / left / claimed_working.
- * Continue не живёт в active: разрешение сразу consumed и привязано к checkpointId.
- * Истёкший claim не считается активным и решение не даёт.
+ * Continue не живёт в active; разрешение действует, пока задача у того же владельца.
+ * Новые checkpoint разрешение не отзывают. Активный захват сам по себе не требует решения.
  */
 export function recoveryState(root, task, now = Date.now()) {
   const row = parseTasks(readText(rel(root, "workflow/TASKS.md"))).find((t) => t.num === task)
@@ -1239,12 +1278,12 @@ export function recoveryState(root, task, now = Date.now()) {
   if (rec && rec.action === "leave" && rec.status === "active") return "left"
   const points = listTaskCheckpoints(root, task)
   const cp = points.valid[0] || null
-  const activeClaim = listClaims(root, now).some((c) => c.task === task && c.active)
-  if (rec && rec.action === "continue" && rec.status === "consumed" && activeClaim) {
-    const bound = cp ? rec.checkpointId === cp.id : true
-    if (bound) return "claimed_working"
+  const claim = listClaims(root, now).find((c) => c.task === task && c.active)
+  if (rec && rec.action === "continue" && rec.status === "consumed" && claim) {
+    const sameOwner = !rec.owner || rec.owner === claim.owner
+    if (sameOwner) return "claimed_working"
   }
-  if (points.invalid.length || cp || activeClaim) return "needs_decision"
+  if (points.invalid.length || cp) return "needs_decision"
   return "none"
 }
 
@@ -1306,6 +1345,7 @@ function cancelText(task, plan, applied) {
   if (plan.ok) {
     lines.push("Статус: SAFE")
     lines.push(`- восстановить tracked (git restore --worktree): ${plan.tracked.map((x) => x.p).join(", ") || "нет"}`)
+    lines.push(`- восстановить удалённые (по точному baseline): ${(plan.restored || []).map((x) => x.p).join(", ") || "нет"}`)
     lines.push(`- удалить untracked (только точные пути): ${plan.untracked.map((x) => x.p).join(", ") || "нет"}`)
     lines.push("TASKS/state/LOG/коммиты и checkpoint не трогаются.")
     if (!applied) lines.push(`Применить: recover ${task} --cancel --apply${plan.untracked.length ? " " + plan.untracked.map((x) => `--confirm-untracked "${x.p}"`).join(" ") : ""}`)
@@ -1329,7 +1369,7 @@ export function cancelPlan(root, task, confirms = [], now = Date.now()) {
   const points = listTaskCheckpoints(root, task)
   if (!points.valid.length) {
     reasons.push("нет валидной контрольной точки — нечего откатывать")
-    return { ok: false, reasons, tracked: [], untracked: [], confirms: [...confirms] }
+    return { ok: false, reasons, tracked: [], untracked: [], restored: [], confirms: [...confirms] }
   }
   const cp = points.valid[0]
   const snap = collectSnapshot(root)
@@ -1343,8 +1383,19 @@ export function cancelPlan(root, task, confirms = [], now = Date.now()) {
   }
   const others = listClaims(root, now).filter((c) => c.active && c.task !== task)
   if (others.length) reasons.push(`активные захваты других задач: ${others.map((c) => "№" + c.task).join(", ")}`)
+  // Текущий чат не должен блокировать собственную отмену heartbeat-ом своей сессии.
+  // В принятой модели один чат; несколько живых сессий — неоднозначность → отказ.
   const sessions = listSessions(root, now)
-  if (sessions.length) reasons.push("есть живые сессии OpenCode — отмена возможна только после их завершения")
+  const current = process.env.PROTOCOL_SESSION
+  // Без явного sessionID единственную живую сессию считаем текущим чатом.
+  const otherSessions = current ? sessions.filter((s) => s.sessionID !== current) : sessions.length === 1 ? [] : sessions
+  if (otherSessions.length) {
+    reasons.push(
+      current
+        ? `активные сессии OpenCode, кроме текущей: ${otherSessions.map((s) => s.sessionID).join(", ")}`
+        : "несколько активных сессий OpenCode — неясно, какая из них текущая",
+    )
+  }
 
   if (diff) {
     for (const p of [...diff.stagedChanged, ...diff.restaged]) reasons.push(`staged в checkpoint — отмена не поддерживается: ${p}`)
@@ -1355,6 +1406,7 @@ export function cancelPlan(root, task, confirms = [], now = Date.now()) {
   const cpMap = new Map(((cp.git && cp.git.files) || []).map((f) => [f.p, f]))
   const tracked = []
   const untracked = []
+  const restored = []
   const consider = (p) => {
     if (!p || isProtocolPath(p) || isSecretPath(p) || !inside(root, p)) {
       reasons.push(`путь вне проекта или служебный: ${p}`)
@@ -1374,6 +1426,15 @@ export function cancelPlan(root, task, confirms = [], now = Date.now()) {
       reasons.push(`staged в checkpoint — отмена не поддерживается: ${p}`)
       return
     }
+    if (e.h === "deleted") {
+      // Удалённый файл восстанавливаем только из точного индексного хеша.
+      if (e.i && /^[0-9a-f]{16}$/.test(e.i) && !cpMap.has(p)) {
+        restored.push({ p, h: e.i, i: e.i, s: e.s })
+      } else {
+        reasons.push(`нет точного baseline для удалённого файла: ${p}`)
+      }
+      return
+    }
     const item = { p, h: e.h, z: e.z, i: e.i, s: e.s, m: e.m }
     if (String(e.s || "").includes("?")) {
       if (!confirms.includes(p)) reasons.push(`untracked ${p}: нужно --confirm-untracked "${p}"`)
@@ -1382,9 +1443,21 @@ export function cancelPlan(root, task, confirms = [], now = Date.now()) {
       tracked.push(item)
     }
   }
-  if (diff) for (const p of [...diff.changed, ...diff.added]) consider(p)
-  if (!tracked.length && !untracked.length && !reasons.length) reasons.push("нет изменений после checkpoint — отменять нечего")
-  return { ok: reasons.length === 0, reasons, tracked, untracked, confirms: [...confirms], cp }
+  if (diff) {
+    for (const p of [...diff.changed, ...diff.added]) consider(p)
+    // Файл, который был в точке и исчез: если восстановить нечем, отмена неполная → отказ.
+    for (const p of diff.removed) {
+      if (!p || isProtocolPath(p) || isSecretPath(p) || !inside(root, p)) {
+        reasons.push(`путь вне проекта или служебный: ${p}`)
+      } else {
+        reasons.push(`удалённый файл без достоверного baseline: ${p}`)
+      }
+    }
+  }
+  if (!tracked.length && !untracked.length && !restored.length && !reasons.length) {
+    reasons.push("нет изменений после checkpoint — отменять нечего")
+  }
+  return { ok: reasons.length === 0, reasons, tracked, untracked, restored, confirms: [...confirms], cp }
 }
 
 /** Повторная проверка + применение. Любая неопределённость → code 3, ноль изменений. */
@@ -1394,8 +1467,8 @@ export function applyCancel(root, task, plan, opts = {}) {
   return withLock(root, () => {
     const fresh = cancelPlan(root, task, confirms)
     if (!fresh.ok) return { code: 3, text: cancelText(task, fresh, false) }
-    const expected = [...plan.tracked, ...plan.untracked]
-    const actual = [...fresh.tracked, ...fresh.untracked]
+    const expected = [...plan.tracked, ...plan.untracked, ...(plan.restored || [])]
+    const actual = [...fresh.tracked, ...fresh.untracked, ...fresh.restored]
     const same =
       expected.length === actual.length &&
       actual.every((a) => {
@@ -1405,6 +1478,23 @@ export function applyCancel(root, task, plan, opts = {}) {
     if (!same) {
       const drift = { ok: false, reasons: ["файлы изменились после плана отмены — повторите recover --cancel"], tracked: [], untracked: [] }
       return { code: 3, text: cancelText(task, drift, false) }
+    }
+
+    for (const item of fresh.restored) {
+      const abs = inside(root, item.p)
+      if (!abs || isProtocolPath(item.p) || isSecretPath(item.p) || !/^[0-9a-f]{16}$/.test(item.h)) {
+        return { code: 3, text: cancelText(task, { ok: false, reasons: ["ненадёжный baseline: " + item.p], tracked: [], untracked: [] }, false) }
+      }
+      // Перед изменением ещё раз проверяем, что файл действительно отсутствует.
+      if (existsSync(abs)) {
+        return { code: 3, text: cancelText(task, { ok: false, reasons: ["файл появился после плана: " + item.p], tracked: [], untracked: [] }, false) }
+      }
+      const r = runGit(root, ["restore", "--worktree", "--", item.p])
+      // Индексный хеш Git ≠ hash16() содержимого: сверяем с индексом и чистоту worktree.
+      const clean = runGit(root, ["diff", "--quiet", "--", item.p])
+      if (!r.ok || !existsSync(abs) || !clean.ok) {
+        return { code: 3, text: cancelText(task, { ok: false, reasons: ["восстановление не совпало с baseline: " + item.p], tracked: [], untracked: [] }, false) }
+      }
     }
 
     for (const item of fresh.tracked) {
@@ -1447,7 +1537,11 @@ export function applyCancel(root, task, plan, opts = {}) {
       status: "applied",
       checkpointId: fresh.cp ? fresh.cp.id : null,
       note: "отмена применена",
-      cancel: { tracked: fresh.tracked.map((x) => x.p), untracked: fresh.untracked.map((x) => x.p) },
+      cancel: {
+        tracked: fresh.tracked.map((x) => x.p),
+        restored: fresh.restored.map((x) => x.p),
+        untracked: fresh.untracked.map((x) => x.p),
+      },
     })
     return { code: 0, text: cancelText(task, fresh, true) }
   })
@@ -1581,7 +1675,8 @@ function cmdRecover(root, rest, opts = {}) {
         action: "continue",
         status: "consumed",
         checkpointId: cp ? cp.id : null,
-        note: "явное разрешение пользователя; потреблено созданием захвата",
+        owner: opts.as || process.env.PROTOCOL_OWNER || "agent",
+        note: "явное разрешение пользователя; действует, пока владелец задачи не сменился",
       })
       return {
         code: 0,
@@ -1941,11 +2036,14 @@ function claimLocked(root, n, opts) {
 
   if (prevActive && prev.owner !== owner && !opts.force) return { code: 2, text: busyText(prev) }
 
+  // Сессию прежнего владельца переносим только при продлении своего захвата.
+  // Принудительный перехват создаёт захват с данными нового владельца.
+  const carrySession = !opts.force && prevActive && prev.owner === owner && prev.session
   const claim = {
     task: n,
     owner,
     tool,
-    ...(opts.session ? { session: opts.session } : prev && prev.session ? { session: prev.session } : {}),
+    ...(opts.session ? { session: opts.session } : carrySession ? { session: prev.session } : {}),
     takenAt: prevActive && prev.takenAt ? prev.takenAt : nowIso(),
     heartbeatAt: nowIso(),
     expiresAt: nowIso(new Date(now + CLAIM_TTL_MS)),
@@ -2015,12 +2113,12 @@ function finishLocked(root, n) {
   for (const [key, plan] of Object.entries(state.plans || {})) {
     const step = (plan.steps || []).find((s) => s.task === n)
     if (!step) continue
-    if (step.status !== "done") {
+    if (!isStepClosed(step)) {
       step.status = "done"
       step.done = today()
       lines.push(`Шаг ${step.id} плана ${key} → ГОТОВ.`)
     }
-    const open = (plan.steps || []).filter((s) => s.status !== "done")
+    const open = (plan.steps || []).filter((s) => !isStepClosed(s))
     if (!open.length && plan.status !== "closed") {
       plan.status = "closed"
       plan.closed = today()
@@ -2082,7 +2180,7 @@ function pruneLocked(root, opts) {
   const lines = md.split(/\r?\n/)
   const tasks = parseTasks(md)
   const openCount = tasks.filter((t) => !isClosedTask(t.statusWord)).length
-  const closed = tasks.filter((t) => t.statusWord === "ГОТОВА")
+  const closed = tasks.filter((t) => isClosedTask(t.statusWord))
   const keepCount = Number.isInteger(opts.keep) ? opts.keep : PRUNE_KEEP
   const days = Number.isInteger(opts.days) ? opts.days : PRUNE_DAYS
   // keepCount = 0 → не оставляем ничего (slice(-0) вернул бы весь массив).
@@ -2200,6 +2298,22 @@ function cmdCheck(root) {
   const problems = []
 
   if (!tasks.length) problems.push("workflow/TASKS.md: таблица задач не распознана")
+
+  // Ссылки на спек/план необязательны; если указаны — проверяем existence файла.
+  const refRe = /\b(spec|plan)\s*:\s*([^\s|,;]+)/gi
+  for (const t of tasks) {
+    for (const m of String(t.title).matchAll(refRe)) {
+      const ref = String(m[2]).replace(/^["'`]|["'`]$/g, "")
+      if (!existsSync(rel(root, ref))) {
+        problems.push(`задача №${t.num}: ${m[1].toLowerCase()} ${ref} — файл не найден`)
+      }
+    }
+  }
+  for (const key of Object.keys(state.plans || {})) {
+    if ((key.includes("/") || key.endsWith(".md")) && !existsSync(rel(root, key))) {
+      problems.push(`план ${key}: файл не найден`)
+    }
+  }
 
   let stepsTotal = 0
   let stepsDone = 0
@@ -2399,7 +2513,7 @@ export const HELP = `protocol — единый ответ о состоянии 
   node workflow/tools/protocol.mjs prune [--dry]       закрытые >14 дн. → workflow/TASKS-archive.md (последние 10 остаются)
   node workflow/tools/protocol.mjs context [--write]   компактный бриф (--write → workflow/CONTEXT.md)
   node workflow/tools/protocol.mjs sessions            живые сессии OpenCode
-  node --test                          тесты движка (44 проверки, без зависимостей)
+  node --test                          тесты движка (node --test, без зависимостей)
 
 Флаги: --force (перехватить чужой активный захват), --as <имя> (кто взял),
        --write (записать workflow/CONTEXT.md), --dry (предпросмотр prune),

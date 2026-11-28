@@ -479,5 +479,8 @@ try {
 }
 catch { Fail $_.Exception.Message }
 
+# Обязательная самопроверка не пройдена — установка не считается успешной.
+if (-not $checked) { Fail 'обязательная самопроверка не пройдена: исправьте причину и повторите установку' }
+
 Show-Report -Target $Target -ProjectName $ProjectName -Checked $checked -HasGit ([bool]$gitExe)
 exit 0

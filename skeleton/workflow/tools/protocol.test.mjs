@@ -16,7 +16,7 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 import { spawn, spawnSync } from "node:child_process"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync, cpSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, unlinkSync, utimesSync, writeFileSync, cpSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
@@ -859,18 +859,20 @@ test("continue: consumed + claim в одной команде; повтор от
   assert.equal(recoveryFile(dir, 1).status, "consumed")
 })
 
-test("старый continue после смены точки не разблокирует claim/finish", async (t) => {
+test("continue сохраняется после новых checkpoint: полный цикл до finish", async (t) => {
   const dir = gitFixture(t)
   if (!dir) return
   assert.equal(run(dir, "checkpoint", "1", "--next", "до прерывания").code, 0)
   assert.equal(run(dir, "recover", "1", "--continue", "--as", "art").code, 0)
+  assert.equal(run(dir, "recover", "1", "--details").code, 0)
   assert.equal(run(dir, "checkpoint", "1", "--next", "после прерывания").code, 0)
-  const before = protocolState(dir)
+  assert.equal(run(dir, "checkpoint", "1", "--next", "ещё одна точка").code, 0)
+  const state = P.recoveryState(dir, 1)
+  assert.equal(state, "claimed_working", "checkpoint не отзывает разрешение")
   const finish = await runProcess(dir, ["finish", "1"])
-  assert.equal(finish.code, 2, finish.text)
-  const claim = await runProcess(dir, ["claim", "1", "--as", "bob"])
-  assert.equal(claim.code, 2, claim.text)
-  assert.deepEqual(protocolState(dir), before)
+  assert.equal(finish.code, 0, finish.text)
+  assert.equal(taskRow(dir, 1).statusWord, "ГОТОВА")
+  assert.equal(recoveryFile(dir, 1).status, "applied")
 })
 
 test("истёкший claim TTL 3 ч не блокирует новое разрешение", (t) => {
@@ -1031,10 +1033,10 @@ function pluginFixture(t, { enabled = true } = {}) {
 }
 
 /** Минимальная имитация OpenCode: только реально используемые плагином хуки. */
-async function pluginSetup(dir, { noContext = false } = {}) {
+async function pluginSetup(dir, { noContext = false, messages = [] } = {}) {
   const mod = await import(pathToFileURL(PLUGIN).href)
   const hooks = { context: [], prompt: [], "execute.before": [], evaluate: [] }
-  const make = (name) => (fn) => {
+  const make = () => (name, fn) => {
     hooks[name].push(fn)
     return { dispose: async () => {} }
   }
@@ -1043,12 +1045,12 @@ async function pluginSetup(dir, { noContext = false } = {}) {
     session: {
       hook: (name, fn) => {
         if (noContext && name === "context") throw new Error("хук context недоступен")
-        return make(name)(fn)
+        return make()(name, fn)
       },
-      context: async () => [],
+      context: async () => messages,
     },
-    tool: { hook: make("execute.before") },
-    permission: { hook: make("evaluate") },
+    tool: { hook: make() },
+    permission: { hook: make() },
   }
   const dispose = await mod.default.setup(ctx)
   return { hooks, dispose }
@@ -1282,4 +1284,264 @@ test("plugin: для completed_early banner не показывается", asyn
   hooks.prompt[0](prompt)
   assert.equal(hasBanner(prompt.prompt.text), false)
   await dispose()
+})
+
+/* ================================================== корректирующий аудит */
+
+test("lock: просроченная блокировка с чужим владельцем забирается без остатка", (t) => {
+  const dir = fixture(t)
+  mkdirSync(lockDir(dir), { recursive: true })
+  write(dir, `workflow/.protocol.lock/${P.LOCK_OWNER_FILE}`, JSON.stringify({ token: "other.pid", pid: 999999 }) + "\n")
+  const old = new Date(Date.now() - 60_000)
+  utimesSync(lockDir(dir), old, old)
+  const res = run(dir, "claim", "1", "--as", "art")
+  assert.equal(res.code, 0, res.text)
+  assert.equal(existsSync(lockDir(dir)), false, "своя блокировка снята")
+  const stale = readdirSync(path.join(dir, "workflow")).filter((f) => f.startsWith(".protocol.lock.stale"))
+  assert.deepEqual(stale, [], "карантин просроченной блокировки убран")
+})
+
+test("claim --force: новый владелец не наследует sessionID прежнего", (t) => {
+  const dir = fixture(t)
+  assert.equal(run(dir, "claim", "1", "--as", "art", "--session", "old-session").code, 0)
+  const forced = run(dir, "claim", "1", "--as", "bob", "--force")
+  assert.equal(forced.code, 0, forced.text)
+  const claim = JSON.parse(read(dir, "workflow/claims/1.json"))
+  assert.equal(claim.owner, "bob")
+  assert.equal(claim.session, undefined, "старый sessionID не перенесён")
+})
+
+test("claim: продление своим владельцем сохраняет sessionID", (t) => {
+  const dir = fixture(t)
+  assert.equal(run(dir, "claim", "1", "--as", "art", "--session", "s1").code, 0)
+  assert.equal(run(dir, "claim", "1", "--as", "art").code, 0)
+  assert.equal(JSON.parse(read(dir, "workflow/claims/1.json")).session, "s1")
+})
+
+test("Recovery: активный захват без точки и решения не требует решения", (t) => {
+  const dir = fixture(t)
+  assert.equal(run(dir, "claim", "1", "--as", "art").code, 0)
+  assert.equal(P.recoveryState(dir, 1), "none")
+  const open = run(dir, "open")
+  assert.doesNotMatch(open.text, /ТРЕБУЕТСЯ РЕШЕНИЕ/)
+  const details = run(dir, "recover", "1", "--details")
+  assert.match(details.text, /Состояние: none/)
+  const finish = run(dir, "finish", "1")
+  assert.equal(finish.code, 0, finish.text)
+})
+
+test("Continue: смена владельца и потеря захвата требуют нового решения", (t) => {
+  const dir = gitFixture(t)
+  if (!dir) return
+  assert.equal(run(dir, "checkpoint", "1", "--next", "шаг").code, 0)
+  assert.equal(run(dir, "recover", "1", "--continue", "--as", "art").code, 0)
+  assert.equal(run(dir, "claim", "1", "--as", "bob", "--force").code, 0)
+  assert.equal(P.recoveryState(dir, 1), "needs_decision", "смена владельца отзывается разрешение")
+  assert.equal(run(dir, "finish", "1").code, 2)
+  assert.equal(run(dir, "release", "1").code, 0)
+  assert.equal(P.recoveryState(dir, 1), "needs_decision", "потеря захвата требует решения")
+  assert.equal(run(dir, "recover", "1", "--continue", "--as", "bob").code, 0)
+  assert.equal(P.recoveryState(dir, 1), "claimed_working")
+  assert.equal(run(dir, "finish", "1").code, 0)
+})
+
+test("cancel: текущая сессия не блокирует отмену, несколько сессий — отказ", (t) => {
+  const dir = gitFixture(t)
+  if (!dir) return
+  cancelReady(dir)
+  writeFileSync(path.join(dir, "src/app.js"), "two\n")
+  mkdirSync(path.join(dir, "workflow/sessions"), { recursive: true })
+  const session = { sessionID: "current", heartbeatAt: new Date().toISOString(), startedAt: new Date().toISOString() }
+  write(dir, "workflow/sessions/current.json", JSON.stringify(session) + "\n")
+  const ok = run(dir, "recover", "1", "--cancel", "--apply")
+  assert.equal(ok.code, 0, ok.text)
+  assert.equal(read(dir, "src/app.js").replace(/\r\n/g, "\n"), "one\n")
+
+  const dir2 = gitFixture(t)
+  if (!dir2) return
+  cancelReady(dir2)
+  writeFileSync(path.join(dir2, "src/app.js"), "two\n")
+  mkdirSync(path.join(dir2, "workflow/sessions"), { recursive: true })
+  for (const id of ["a", "b"]) {
+    write(dir2, `workflow/sessions/${id}.json`, JSON.stringify({ sessionID: id, heartbeatAt: new Date().toISOString() }) + "\n")
+  }
+  const refused = run(dir2, "recover", "1", "--cancel", "--apply")
+  assert.equal(refused.code, 3, refused.text)
+  assert.match(refused.text, /несколько активных сессий/)
+  assert.equal(read(dir2, "src/app.js"), "two\n")
+})
+
+test("cancel: удалённый после checkpoint tracked-файл восстанавливается по точному baseline", (t) => {
+  const dir = gitFixture(t)
+  if (!dir) return
+  writeFileSync(path.join(dir, "src/keep.txt"), "baseline\n")
+  gitRun(dir, ["add", "src/keep.txt"])
+  gitRun(dir, ["commit", "-qm", "keep"])
+  assert.equal(run(dir, "checkpoint", "1", "--next", "шаг").code, 0)
+  unlinkSync(path.join(dir, "src/keep.txt"))
+  const plan = P.cancelPlan(dir, 1, [])
+  assert.equal(plan.ok, true, plan.reasons.join("; "))
+  assert.ok(plan.restored.some((x) => x.p === "src/keep.txt"), JSON.stringify(plan.restored))
+  const res = run(dir, "recover", "1", "--cancel", "--apply")
+  assert.equal(res.code, 0, res.text)
+  assert.equal(read(dir, "src/keep.txt").replace(/\r\n/g, "\n"), "baseline\n")
+  assert.ok(recoveryFile(dir, 1).cancel.restored.includes("src/keep.txt"))
+})
+
+test("cancel: удалённый файл без baseline и изменение после плана — отказ", (t) => {
+  const dir = gitFixture(t)
+  if (!dir) return
+  writeFileSync(path.join(dir, "src/keep.txt"), "dirty\n")
+  assert.equal(run(dir, "checkpoint", "1", "--next", "шаг").code, 0)
+  unlinkSync(path.join(dir, "src/keep.txt"))
+  const unsafe = P.cancelPlan(dir, 1, [])
+  assert.equal(unsafe.ok, false)
+  assert.ok(unsafe.reasons.some((r) => /baseline/.test(r)), unsafe.reasons.join("; "))
+
+  const dir2 = gitFixture(t)
+  if (!dir2) return
+  writeFileSync(path.join(dir2, "src/keep.txt"), "baseline\n")
+  gitRun(dir2, ["add", "src/keep.txt"])
+  gitRun(dir2, ["commit", "-qm", "keep"])
+  assert.equal(run(dir2, "checkpoint", "1", "--next", "шаг").code, 0)
+  unlinkSync(path.join(dir2, "src/keep.txt"))
+  const plan = P.cancelPlan(dir2, 1, [])
+  assert.equal(plan.ok, true, plan.reasons.join("; "))
+  writeFileSync(path.join(dir2, "src/keep.txt"), "другое содержимое\n")
+  const res = P.applyCancel(dir2, 1, plan, {})
+  assert.equal(res.code, 3, res.text)
+  assert.equal(read(dir2, "src/keep.txt"), "другое содержимое\n")
+})
+
+test("completed_early: смешанный план — next и check видят только открытые шаги, prune архивирует оба статуса", (t) => {
+  const dir = fixture(t)
+  const rows = read(dir, "workflow/TASKS.md")
+  const extra = [
+    "| 2 | Вторая | ГОТОВА (28.11.2026) | OpenCode | 28.11.2026 |",
+    "| 3 | Третья | ЗАВЕРШЕНА ДОСРОЧНО (completed_early, 28.11.2026) | OpenCode | 28.11.2026 |",
+  ].join("\n")
+  write(dir, "workflow/TASKS.md", rows.trimEnd() + "\n" + extra + "\n")
+  const st = stateOf(dir)
+  st.plans.demo.steps.push(
+    { id: "B", task: 2, title: "Второй шаг", status: "done" },
+    { id: "C", task: 3, title: "Третий шаг", status: "completed_early" },
+  )
+  st.next = { kind: "step", task: 1, plan: "demo", text: "Шаг A", why: "первый" }
+  write(dir, "workflow/state.json", JSON.stringify(st, null, 2) + "\n")
+  const finish = run(dir, "finish", "1")
+  assert.equal(finish.code, 0, finish.text)
+  const after = stateOf(dir)
+  assert.equal(after.plans.demo.steps[0].status, "done")
+  assert.equal(after.plans.demo.steps[1].status, "done")
+  assert.equal(after.plans.demo.steps[2].status, "completed_early", "различие статусов сохранено")
+  assert.equal(after.next.task, null, "next не ведёт на досрочно закрытый шаг")
+  const step = run(dir, "step", "demo")
+  assert.match(step.text, /C ЗАВЕРШЕНА ДОСРОЧНО/)
+  const check = run(dir, "check")
+  assert.equal(check.code, 0, check.text)
+  const prune = run(dir, "prune", "--days", "0", "--keep", "0")
+  assert.equal(prune.code, 0, prune.text)
+  const arch = read(dir, "workflow/TASKS-archive.md")
+  assert.match(arch, /Вторая/)
+  assert.match(arch, /Третья/)
+})
+
+test("check: ссылки на спек/план необязательны, но указанные файлы проверяются", (t) => {
+  const dir = fixture(t)
+  const md = read(dir, "workflow/TASKS.md").replace(
+    "| 1 | Первая задача (демо) | СВОБОДНА | — | — |",
+    "| 1 | Первая задача spec: project/specs/missing.md | СВОБОДНА | — | — |",
+  )
+  write(dir, "workflow/TASKS.md", md)
+  const bad = run(dir, "check")
+  assert.equal(bad.code, 1, bad.text)
+  assert.match(bad.text, /spec project\/specs\/missing\.md — файл не найден/)
+  mkdirSync(path.join(dir, "project/specs"), { recursive: true })
+  write(dir, "project/specs/missing.md", "# spec\n")
+  assert.equal(run(dir, "check").code, 0)
+  write(dir, "workflow/TASKS.md", read(dir, "workflow/TASKS.md").replace(" spec: project/specs/missing.md", ""))
+  const st = stateOf(dir)
+  st.plans["project/modules/missing-plan.md"] = { title: "нет", status: "open", steps: [] }
+  write(dir, "workflow/state.json", JSON.stringify(st, null, 2) + "\n")
+  const badPlan = run(dir, "check")
+  assert.equal(badPlan.code, 1, badPlan.text)
+  assert.match(badPlan.text, /план project\/modules\/missing-plan\.md: файл не найден/)
+})
+
+test("publishNew: EPERM не меняет id; ENOSYS не обещает NTFS/ReFS", (t) => {
+  const dir = fixture(t)
+  const cp = { schema: 1, id: "20260101T000000000-eeeeeeee", task: 1, next: "x", status: "in_progress" }
+  let calls = 0
+  const eperm = () => {
+    calls++
+    const e = new Error("busy")
+    e.code = "EPERM"
+    throw e
+  }
+  assert.throws(() => P.publishNew(dir, 1, cp, { linkSync: eperm, allowUnsafe: true }), /после 3 попыток/)
+  assert.equal(calls, 3)
+  assert.deepEqual(pointFiles(dir, 1), [])
+
+  const enosys = () => {
+    const e = new Error("no hardlink")
+    e.code = "ENOSYS"
+    throw e
+  }
+  assert.throws(
+    () => P.publishNew(dir, 1, cp, { linkSync: enosys }),
+    (err) => {
+      assert.match(err.message, /CHECKPOINT_FS_NO_HARDLINK/)
+      assert.match(err.message, /не поддерживает создание hard links/)
+      assert.doesNotMatch(err.message, /NTFS|ReFS/)
+      return true
+    },
+  )
+})
+
+test("HELP: не фиксирует устаревшее число тестов", () => {
+  assert.doesNotMatch(P.HELP, /44 проверки|25 проверки|70 проверки/)
+  assert.match(P.HELP, /node --test/)
+})
+
+test("plugin: согласие только от пользователя, с отрицанием и привязкой к действию", async (t) => {
+  const risky = "dnf install nginx"
+  async function effect(messages) {
+    const dir = pluginFixture(t)
+    if (!dir) return null
+    const { hooks, dispose } = await pluginSetup(dir, { messages })
+    const event = { sessionID: "s1", action: "shell", resources: [risky] }
+    await hooks.evaluate[0](event)
+    await dispose()
+    return event.effect
+  }
+  assert.equal(await effect([{ role: "user", content: "не разрешаю dnf install nginx" }]), "deny")
+  assert.equal(await effect([{ role: "user", content: "не подтверждаю dnf install nginx" }]), "deny")
+  assert.equal(await effect([{ role: "assistant", content: "подтверждаю dnf install nginx" }]), "deny")
+  assert.equal(await effect([{ role: "user", content: "подтверждаю shutdown" }]), "deny")
+  assert.equal(await effect([{ role: "user", content: "что дальше?" }]), "deny")
+  assert.equal(await effect([{ role: "user", content: "подтверждаю dnf install nginx" }]), undefined)
+})
+
+test("plugin: захват продлевается после перезапуска и во время автономной работы", (t) => {
+  const dir = pluginFixture(t)
+  if (!dir) return
+  assert.equal(run(dir, "claim", "1", "--as", "art", "--session", "old").code, 0)
+  const past = new Date(Date.now() - P.CLAIM_TTL_MS - 60_000).toISOString()
+  const p = path.join(dir, "workflow/claims/1.json")
+  const claim = JSON.parse(readFileSync(p, "utf8"))
+  claim.expiresAt = past
+  writeFileSync(p, JSON.stringify(claim, null, 2) + "\n")
+  return (async () => {
+    const { hooks, dispose } = await pluginSetup(dir) // новый экземпляр: внутренней памяти нет
+    hooks.prompt[0]({ sessionID: "fresh", prompt: { text: "привет" } })
+    let now = JSON.parse(readFileSync(p, "utf8"))
+    assert.ok(Date.parse(now.expiresAt) > Date.now(), "продление после перезапуска")
+    now.expiresAt = past
+    writeFileSync(p, JSON.stringify(now, null, 2) + "\n")
+    hooks["execute.before"][0]({ sessionID: "fresh", tool: "shell", input: { command: "node build.js" } })
+    now = JSON.parse(readFileSync(p, "utf8"))
+    assert.ok(Date.parse(now.expiresAt) > Date.now(), "продление во время автономной работы")
+    assert.equal(now.owner, "art")
+    await dispose()
+  })()
 })

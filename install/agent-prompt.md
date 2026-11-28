@@ -62,7 +62,7 @@
 - `protocol check` → «Расхождений нет»;
 - `protocol next` показывает задачу №1 (демо-задача «прочитать AGENTS.md и подогнать шаблон»);
 - `git log --oneline` показывает один коммит «шаблон агентской системы…»;
-- `node --test` → `fail 0` (70 проверок Stage 1–3);
+- `node --test` → `fail 0` (полный набор Stage 1–3);
 - в папке есть `AGENTS.md`, `workflow/`, `project/`, `.opencode/plugins/protocol/`;
 - плагин показывает banner незавершённой задачи, но не продолжает её без решения пользователя
   (`recover N --details|--continue|--leave|--cancel|--complete-early`).

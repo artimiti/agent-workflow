@@ -44,12 +44,15 @@ node workflow/tools/protocol.mjs recover 1 --continue         # продолжи
 node workflow/tools/protocol.mjs recover 1 --leave            # отложить (без TTL)
 node workflow/tools/protocol.mjs recover 1 --cancel [--apply] # отменить изменения
 node workflow/tools/protocol.mjs recover 1 --complete-early   # завершить как есть
-node --test                # тесты движка (70 проверок)
+node --test                # полный набор тестов движка
 ```
 
 4. Незавершённую задачу не продолжай автоматически: `open`/`next`/`context` и плагин только
    показывают уведомление; решение принимает пользователь одной из команд `recover` выше.
-5. Закончил работу — запись в `workflow/LOG.md` сверху, обновить `workflow/STATUS.md`, коммит.
+   Разрешение `--continue` сохраняется при новых checkpoint, пока владелец не сменился.
+5. Спеки и планы необязательны. В строке задачи можно указать `spec: <путь>` и/или
+   `plan: <путь>` — `protocol check` проверит, что такие файлы есть; без ссылок ошибок нет.
+6. Закончил работу — запись в `workflow/LOG.md` сверху, обновить `workflow/STATUS.md`, коммит.
 
 `claim`/`release`/`finish`/`prune` работают под блокировкой `workflow/.protocol.lock`
 (каталог, атомарный `mkdir`): два чата, взявших одну задачу одновременно, не перетирают

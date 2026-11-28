@@ -22,6 +22,7 @@ workflow/claims/
 
 # Межпроцессная блокировка команд протокола (runtime, живёт миллисекунды)
 workflow/.protocol.lock/
+workflow/.protocol.lock.stale.*/
 
 # Детали отдельных задач (создаются по мере надобности)
 workflow/tasks/
