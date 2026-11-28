@@ -21,6 +21,7 @@
  *   claim <N> [--force]  — взять задачу (workflow/claims/N.json, TTL 3 ч) + отметить «В РАБОТЕ»
  *   release <N>          — освободить задачу
  *   finish <N>           — закрыть задачу: TASKS → ГОТОВА, шаг плана → done, next пересчитан
+ *   checkpoint [N]       — список точек / создать append-only точку (Stage 1)
  *   check                — сверка state ↔ TASKS ↔ LOG (расхождения, свежесть, просрочки)
  *   context [--write]    — компактный бриф (≤4 КБ); --write пишет workflow/CONTEXT.md
  *   sessions             — живые сессии из workflow/sessions
@@ -28,15 +29,36 @@
  *
  * Переменные окружения: PROTOCOL_ROOT (корень проекта; по умолчанию cwd),
  * PROTOCOL_OWNER (кто взял задачу), PROTOCOL_TOOL (имя агента для журнала захвата),
+ * PROTOCOL_SESSION (id сессии для checkpoint), GIT_EXE (путь к git),
+ * CHECKPOINT_ALLOW_UNSAFE_RENAME=1 (осознанный unsafe rename),
  * PROTOCOL_LOCK_WAIT_MS (сколько ждать блокировку; по умолчанию 5000, нужно тестам).
  */
 
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs"
+import {
+  closeSync,
+  existsSync,
+  fsyncSync,
+  linkSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readdirSync,
+  readlinkSync,
+  renameSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+  writeSync,
+} from "node:fs"
+import { createHash, randomBytes } from "node:crypto"
+import { execFileSync } from "node:child_process"
 import path from "node:path"
 import { pathToFileURL } from "node:url"
 
 /** Версия движка. Печатается в `check` — чтобы было видно, отстаёт ли проект от шаблона. */
-export const ENGINE_VERSION = "0.1.0"
+export const ENGINE_VERSION = "0.2.0"
 
 export const CLAIM_TTL_MS = 3 * 60 * 60 * 1000 // 3 часа БЕЗ АКТИВНОСТИ (не «3 часа на задачу»)
 export const SESSION_TTL_MS = 24 * 60 * 60 * 1000
@@ -52,6 +74,29 @@ export const BUDGET = {
 }
 export const PRUNE_DAYS = 14 // закрытые задачи старше — в архив
 export const PRUNE_KEEP = 10 // но последние N закрытых остаются всегда
+
+/* ------------------------------------------------------------- checkpoints */
+
+export const CHECKPOINT_DIR = "workflow/checkpoints"
+export const CHECKPOINT_SCHEMA = 1
+/** Строгое имя точки: всё остальное в каталоге (.tmp, заметки) точкой не считается. */
+export const CHECKPOINT_FILE_RE = /^\d{8}T\d{9}-[0-9a-f]{8}\.json$/
+export const CHECKPOINT_LIMITS = {
+  maxFiles: 50,
+  maxFileBytes: 2 * 1024 * 1024,
+  maxReadBytes: 8 * 1024 * 1024,
+  next: 400,
+  field: 600,
+  problem: 300,
+  problems: 10,
+  owner: 120,
+  session: 120,
+}
+export const CHECKPOINT_STATUSES = ["in_progress", "blocked", "handoff"]
+export const CHECKPOINT_APPROX = "size+mtime"
+export const CHECKPOINT_FS_NO_HARDLINK = "CHECKPOINT_FS_NO_HARDLINK"
+export const CHECKPOINT_CAS_CONFLICT = "CHECKPOINT_CAS_CONFLICT"
+export const CHECKPOINT_ALLOW_UNSAFE = () => process.env.CHECKPOINT_ALLOW_UNSAFE_RENAME === "1"
 
 /**
  * Межпроцессная блокировка на изменяющие команды (claim/release/finish/prune).
@@ -377,6 +422,729 @@ export function listSessions(root, now = Date.now()) {
     out.push({ ...info, ageMin: Math.max(0, Math.round((now - hb) / 60000)) })
   }
   return out.sort((a, b) => Date.parse(b.heartbeatAt) - Date.parse(a.heartbeatAt))
+}
+
+/* ------------------------------------------------------------ checkpoints */
+
+const sha256 = (buf) => createHash("sha256").update(buf).digest("hex")
+export const hash16 = (buf) => sha256(buf).slice(0, 16)
+export const sha256Full = (buf) => sha256(buf)
+
+/** Локальное ISO-время с миллисекундами: 2026-11-28T14:45:12.123+03:00 */
+export function nowIsoMs(d = new Date()) {
+  const base = nowIso(d)
+  const ms = String(d.getMilliseconds()).padStart(3, "0")
+  return base.replace(/(\d{2}:\d{2}:\d{2})([+-])/, `$1.${ms}$2`)
+}
+
+/** Локальная метка для имени точки: YYYYMMDDTHHMMSSmmm. */
+export function checkpointStamp(d = new Date()) {
+  return (
+    String(d.getFullYear()) +
+    pad(d.getMonth() + 1) +
+    pad(d.getDate()) +
+    "T" +
+    pad(d.getHours()) +
+    pad(d.getMinutes()) +
+    pad(d.getSeconds()) +
+    String(d.getMilliseconds()).padStart(3, "0")
+  )
+}
+
+export function makeCheckpointId(d = new Date(), suffix = randomBytes(4).toString("hex")) {
+  return `${checkpointStamp(d)}-${suffix}`
+}
+
+const gitExe = () => process.env.GIT_EXE || "git"
+
+/** Один Git-процесс; ошибка не бросается — вызывающий решает, деградировать или нет. */
+function runGit(root, args, { buffer = false } = {}) {
+  try {
+    const out = execFileSync(gitExe(), args, {
+      cwd: root,
+      encoding: buffer ? null : "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      maxBuffer: 64 * 1024 * 1024,
+      windowsHide: true,
+    })
+    return { ok: true, out: buffer ? Buffer.from(out) : out }
+  } catch (err) {
+    return { ok: false, error: err, code: err.code, out: err.stdout || "", stderr: err.stderr || "" }
+  }
+}
+
+function splitNulBuffer(buf) {
+  const parts = []
+  let start = 0
+  for (let i = 0; i < buf.length; i++) {
+    if (buf[i] !== 0) continue
+    parts.push(buf.subarray(start, i))
+    start = i + 1
+  }
+  if (start < buf.length) parts.push(buf.subarray(start))
+  return parts
+}
+
+/**
+ * `git status --porcelain=v1 -z --untracked-files=all`.
+ * Записи разделены NUL; путь начинается после `XY ` и НЕ обрезается trim().
+ * R/C: следующий NUL-рекорд — старый путь (`o`), текущий — новый (`p`).
+ */
+export function parseGitStatus(input) {
+  const buf = Buffer.isBuffer(input) ? input : Buffer.from(String(input), "utf8")
+  const records = splitNulBuffer(buf)
+  const out = []
+  for (let i = 0; i < records.length; i++) {
+    const rec = records[i]
+    if (rec.length < 4) continue
+    const code = rec.subarray(0, 2).toString("utf8")
+    const p = rec.subarray(3).toString("utf8")
+    if (!p) continue
+    if (code[0] === "R" || code[0] === "C" || code[1] === "R" || code[1] === "C") {
+      const old = records[i + 1] ? records[i + 1].toString("utf8") : ""
+      if (old) i++
+      out.push({ code, p, o: old || undefined })
+    } else {
+      out.push({ code, p })
+    }
+  }
+  return out
+}
+
+/**
+ * `git ls-files -s -z -- <paths>`.
+ * Формат: `mode SP sha SP stage TAB path NUL`; делим по первому TAB.
+ */
+export function parseLsFiles(input) {
+  const buf = Buffer.isBuffer(input) ? input : Buffer.from(String(input), "utf8")
+  const map = new Map()
+  for (const rec of splitNulBuffer(buf)) {
+    const tab = rec.indexOf(9)
+    if (tab < 0) continue
+    const meta = rec.subarray(0, tab).toString("utf8")
+    const p = rec.subarray(tab + 1).toString("utf8")
+    const sha = meta.split(" ")[1]
+    if (p && sha) map.set(p, sha.slice(0, 16))
+  }
+  return map
+}
+
+const slashPath = (p) => String(p || "").replace(/\\/g, "/")
+const displayPath = (p) => JSON.stringify(String(p || "")).slice(1, -1)
+export const isProtocolPath = (p) => {
+  const n = slashPath(p)
+  return (
+    n === "workflow/TASKS.md" ||
+    n === "workflow/state.json" ||
+    n === "workflow/CONTEXT.md" ||
+    n.startsWith("workflow/checkpoints/") ||
+    n === "workflow/.protocol.lock" ||
+    n.startsWith("workflow/.protocol.lock/") ||
+    n.startsWith("workflow/claims/") ||
+    n.startsWith("workflow/sessions/") ||
+    n.startsWith("workflow/tasks/")
+  )
+}
+
+export function isSecretPath(p) {
+  const base = path.basename(String(p || "")).toLowerCase()
+  return (
+    /^\.env(\.|$)/.test(base) ||
+    /\.(pem|key|p12|pfx)$/.test(base) ||
+    /^id_rsa/.test(base) ||
+    /^id_ed25519/.test(base) ||
+    /^credentials/.test(base) ||
+    base === ".npmrc"
+  )
+}
+
+function inside(root, p) {
+  const abs = path.resolve(root, p)
+  const r = path.relative(root, abs)
+  if (!r || r === ".." || r.startsWith(".." + path.sep) || path.isAbsolute(r)) return null
+  return abs
+}
+
+function fsyncDir(dir) {
+  try {
+    const fd = openSync(dir, "r")
+    try {
+      fsyncSync(fd)
+    } finally {
+      closeSync(fd)
+    }
+  } catch {
+    // Windows не открывает каталог как файл — best-effort
+  }
+}
+
+function fileEntry(repoRoot, entry, indexMap, budget) {
+  const abs = inside(repoRoot, entry.p)
+  if (!abs) return null
+  const out = { p: entry.p, s: entry.code }
+  if (entry.o) out.o = entry.o
+  const secret = isSecretPath(entry.p)
+  const i = indexMap.get(entry.p)
+  const deleted = entry.code.includes("D")
+
+  if (deleted) {
+    out.h = "deleted"
+    out.i = i || "deleted"
+    out.z = 0
+    return out
+  }
+
+  let st
+  try {
+    st = lstatSync(abs)
+  } catch {
+    out.h = "deleted"
+    out.i = i || null
+    out.z = 0
+    return out
+  }
+
+  if (secret) {
+    out.h = "redacted"
+    out.i = "redacted"
+    out.z = st.size
+    out.m = st.mtimeMs
+    out.approx = CHECKPOINT_APPROX
+    return out
+  }
+
+  out.i = entry.code === "??" ? null : i || null
+  out.z = st.size
+
+  if (st.isSymbolicLink()) {
+    try {
+      out.h = hash16(Buffer.from(readlinkSync(abs), "utf8"))
+    } catch {
+      out.h = "unreadable"
+    }
+    return out
+  }
+
+  if (!st.isFile()) {
+    out.h = "unreadable"
+    return out
+  }
+
+  if (st.size > CHECKPOINT_LIMITS.maxFileBytes || st.size > budget.left) {
+    out.h = null
+    out.m = st.mtimeMs
+    out.approx = CHECKPOINT_APPROX
+    return out
+  }
+
+  try {
+    const buf = readFileSync(abs)
+    budget.left -= buf.length
+    out.h = hash16(buf)
+    out.z = buf.length
+    return out
+  } catch {
+    out.h = "unreadable"
+    out.approx = CHECKPOINT_APPROX
+    out.m = st.mtimeMs
+    return out
+  }
+}
+
+/**
+ * Снимок рабочего дерева для checkpoint. Git опционален: без него хешируются только
+ * переданные fallbackPaths (пути из прошлой точки).
+ */
+export function collectSnapshot(root, fallbackPaths = [], io = {}) {
+  const git = io.runGit || runGit
+  const top = git(root, ["rev-parse", "--show-toplevel"])
+  const available = top.ok && String(top.out || "").trim().length > 0
+  const collectedAt = nowIsoMs()
+
+  if (!available) {
+    const budget = { left: CHECKPOINT_LIMITS.maxReadBytes }
+    const files = []
+    const seen = new Set()
+    for (const p of Array.isArray(fallbackPaths) ? fallbackPaths : []) {
+      if (!p || seen.has(p) || isProtocolPath(p)) continue
+      seen.add(p)
+      const e = fileEntry(root, { code: "--", p }, new Map(), budget)
+      if (e) files.push(e)
+    }
+    return {
+      available: false,
+      branch: null,
+      head: null,
+      headShort: null,
+      headSubject: null,
+      hashAlgo: "sha256-16",
+      dirtyCount: files.length,
+      truncated: false,
+      files: files.slice(0, CHECKPOINT_LIMITS.maxFiles),
+      collectedAt,
+    }
+  }
+
+  const repoRoot = String(top.out).trim()
+  const head = git(repoRoot, ["rev-parse", "HEAD"])
+  const headShort = git(repoRoot, ["rev-parse", "--short", "HEAD"])
+  const branch = git(repoRoot, ["rev-parse", "--abbrev-ref", "HEAD"])
+  if (!head.ok || !headShort.ok || !branch.ok) {
+    return {
+      available: false,
+      branch: null,
+      head: null,
+      headShort: null,
+      headSubject: null,
+      hashAlgo: "sha256-16",
+      dirtyCount: 0,
+      truncated: false,
+      files: [],
+      collectedAt,
+    }
+  }
+
+  const status = git(repoRoot, ["status", "--porcelain=v1", "-z", "--untracked-files=all"], { buffer: true })
+  if (!status.ok) {
+    return {
+      available: false,
+      branch: null,
+      head: null,
+      headShort: null,
+      headSubject: null,
+      hashAlgo: "sha256-16",
+      dirtyCount: 0,
+      truncated: false,
+      files: [],
+      collectedAt,
+    }
+  }
+
+  const subject = git(repoRoot, ["log", "-1", "--pretty=%s"])
+  const all = parseGitStatus(status.out).filter((e) => !isProtocolPath(e.p))
+  all.sort((a, b) => (a.p < b.p ? -1 : a.p > b.p ? 1 : 0))
+  const total = all.length
+  const entries = all.slice(0, CHECKPOINT_LIMITS.maxFiles)
+
+  let indexMap = new Map()
+  if (entries.length) {
+    const listed = git(repoRoot, ["ls-files", "-s", "-z", "--", ...entries.map((e) => e.p)], { buffer: true })
+    if (listed.ok) indexMap = parseLsFiles(listed.out)
+  }
+
+  const budget = { left: CHECKPOINT_LIMITS.maxReadBytes }
+  const files = []
+  for (const e of entries) {
+    const item = fileEntry(repoRoot, e, indexMap, budget)
+    if (item) files.push(item)
+  }
+
+  return {
+    available: true,
+    branch: String(branch.out).trim(),
+    head: String(head.out).trim(),
+    headShort: String(headShort.out).trim(),
+    headSubject: subject.ok ? String(subject.out).trim() : null,
+    hashAlgo: "sha256-16",
+    dirtyCount: total,
+    truncated: total > CHECKPOINT_LIMITS.maxFiles,
+    files,
+    collectedAt,
+  }
+}
+
+/**
+ * Сравнение снимков. `unknown` — точное сравнение невозможно (approx-файл с теми же
+ * z/m); он НЕ входит в hasChanges и не даёт права утверждать «изменено».
+ */
+export function diffSnapshot(cp, now) {
+  const result = {
+    hasChanges: false,
+    added: [],
+    removed: [],
+    changed: [],
+    stagedChanged: [],
+    restaged: [],
+    approxChanged: [],
+    unknown: [],
+    headMoved: false,
+    branchChanged: false,
+    truncated: Boolean(now && now.truncated),
+    available: Boolean(now && now.available),
+  }
+  if (!cp) {
+    result.hasChanges = Boolean(now && now.dirtyCount > 0)
+    result.added = now && Array.isArray(now.files) ? now.files.map((f) => f.p) : []
+    return result
+  }
+  if (cp.head && now && now.head && cp.head !== now.head) result.headMoved = true
+  if (cp.branch && now && now.branch && cp.branch !== now.branch) result.branchChanged = true
+
+  const oldMap = new Map((cp.files || []).map((f) => [f.p, f]))
+  const newMap = new Map(((now && now.files) || []).map((f) => [f.p, f]))
+  const keys = new Set([...oldMap.keys(), ...newMap.keys()])
+  for (const p of keys) {
+    const a = oldMap.get(p)
+    const b = newMap.get(p)
+    if (!a) {
+      result.added.push(p)
+      continue
+    }
+    if (!b) {
+      result.removed.push(p)
+      continue
+    }
+    const approx = a.approx || b.approx || a.h === null || b.h === null || a.h === "redacted" || b.h === "redacted"
+    if (approx) {
+      if (a.z !== b.z || a.m !== b.m) result.approxChanged.push(p)
+      else result.unknown.push(p)
+      continue
+    }
+    if (a.h !== b.h) result.changed.push(p)
+    else if (a.i !== b.i) result.stagedChanged.push(p)
+    else if (a.s !== b.s) result.restaged.push(p)
+  }
+  result.truncated = Boolean((cp && cp.truncated) || (now && now.truncated))
+  result.hasChanges = Boolean(
+    result.headMoved ||
+      result.branchChanged ||
+      result.added.length ||
+      result.removed.length ||
+      result.changed.length ||
+      result.stagedChanged.length ||
+      result.restaged.length ||
+      result.approxChanged.length,
+  )
+  return result
+}
+
+/** Временный файл + fsync + link: final либо отсутствует, либо полон. */
+export function publishNew(root, task, checkpoint, io = {}) {
+  const dir = rel(root, path.join(CHECKPOINT_DIR, String(task)))
+  mkdirSync(dir, { recursive: true })
+  const link = io.linkSync || linkSync
+  const rename = io.renameSync || renameSync
+  const exists = io.existsSync || existsSync
+  const now = io.now || new Date()
+  const random = io.randomSuffix || (() => randomBytes(4).toString("hex"))
+  const allowUnsafe = io.allowUnsafe !== undefined ? io.allowUnsafe : CHECKPOINT_ALLOW_UNSAFE()
+  let cp = { ...checkpoint }
+  if (!cp.id) cp.id = makeCheckpointId(now, random())
+
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const final = rel(root, path.join(CHECKPOINT_DIR, String(task), `${cp.id}.json`))
+    const tmp = path.join(dir, `.${cp.id}.${process.pid}.${random()}.tmp`)
+    let fd
+    try {
+      fd = openSync(tmp, "wx")
+      writeSync(fd, Buffer.from(JSON.stringify(cp, null, 2) + "\n", "utf8"))
+      fsyncSync(fd)
+    } catch (err) {
+      if (fd !== undefined) {
+        try {
+          closeSync(fd)
+        } catch {}
+      }
+      try {
+        unlinkSync(tmp)
+      } catch {}
+      throw err
+    }
+    try {
+      closeSync(fd)
+    } catch {}
+
+    try {
+      link(tmp, final)
+      try {
+        unlinkSync(tmp)
+      } catch {}
+      fsyncDir(dir)
+      return { checkpoint: cp, path: final, unsafe: false }
+    } catch (err) {
+      if ((err.code === "ENOSYS" || err.code === "EXDEV") && allowUnsafe) {
+        return unsafePublish(root, task, cp, tmp, rename, exists, random, dir)
+      }
+      try {
+        unlinkSync(tmp)
+      } catch {}
+      if (err.code === "EEXIST") {
+        cp = { ...cp, id: makeCheckpointId(now, random()) }
+        continue
+      }
+      if (err.code === "ENOSYS" || err.code === "EXDEV") {
+        throw new ProtocolError(
+          `${CHECKPOINT_FS_NO_HARDLINK}: файловая система не поддерживает hard links ` +
+            `(NTFS/ReFS обязателен). Перенесите проект или явно включите ` +
+            `CHECKPOINT_ALLOW_UNSAFE_RENAME=1.`,
+        )
+      }
+      if (err.code === "EPERM" || err.code === "EBUSY") {
+        if (attempt < 2) {
+          cp = { ...cp, id: makeCheckpointId(now, random()) }
+          continue
+        }
+        throw new ProtocolError(
+          `не удалось опубликовать checkpoint после 3 попыток (${err.code}); ` +
+            `unsafe fallback не используется — повторите команду.`,
+        )
+      }
+      throw err
+    }
+  }
+  throw new ProtocolError("не удалось подобрать уникальное имя checkpoint (3 попытки)")
+}
+
+function unsafePublish(root, task, cp, tmp, rename, exists, random, dir) {
+  // Opt-in только по явному CHECKPOINT_ALLOW_UNSAFE_RENAME=1. По возможности не
+  // перезаписываем существующий final: при коллизии берём новый id.
+  for (let i = 0; i < 3; i++) {
+    const final = rel(root, path.join(CHECKPOINT_DIR, String(task), `${cp.id}.json`))
+    if (!exists(final)) {
+      try {
+        rename(tmp, final)
+        fsyncDir(dir)
+        return { checkpoint: cp, path: final, unsafe: true }
+      } catch (err) {
+        try {
+          unlinkSync(tmp)
+        } catch {}
+        throw err
+      }
+    }
+    cp = { ...cp, id: makeCheckpointId(new Date(), random()) }
+    // temp уже содержит старый id: переписываем, иначе final будет с чужим id.
+    try {
+      writeFileSync(tmp, JSON.stringify(cp, null, 2) + "\n", "utf8")
+    } catch (err) {
+      try {
+        unlinkSync(tmp)
+      } catch {}
+      throw err
+    }
+  }
+  try {
+    unlinkSync(tmp)
+  } catch {}
+  throw new ProtocolError("unsafe rename: не удалось подобрать свободное имя final")
+}
+
+/** Валидация схемы. Возвращает {ok, errors, legacyFinal}; не бросает. */
+export function validateCheckpoint(cp, { task = null } = {}) {
+  const errors = []
+  const bad = (m) => errors.push(m)
+  if (!cp || typeof cp !== "object" || Array.isArray(cp)) return { ok: false, errors: ["checkpoint: не объект"], legacyFinal: false }
+  if (cp.schema !== CHECKPOINT_SCHEMA) bad("schema должен быть 1")
+  if (!Number.isInteger(cp.task) || cp.task < 1) bad("task: целое > 0")
+  if (task !== null && cp.task !== task) bad(`task ${cp.task} не совпадает с каталогом ${task}`)
+  if (typeof cp.id !== "string" || !/^\d{8}T\d{9}-[0-9a-f]{8}$/.test(cp.id)) bad("id: неверный формат")
+  if (typeof cp.createdAt !== "string" || Number.isNaN(Date.parse(cp.createdAt))) bad("createdAt: неверная дата")
+  if (typeof cp.engine !== "string" || !cp.engine) bad("engine: пусто")
+  if (typeof cp.owner !== "string" || !cp.owner) bad("owner: пусто")
+  if (cp.session != null && typeof cp.session !== "string") bad("session: не строка")
+  if (!["in_progress", "blocked", "handoff", "final"].includes(cp.status)) bad("status: неверный")
+  const final = cp.status === "final"
+  if (!final && (typeof cp.next !== "string" || !cp.next.trim())) bad("next: обязателен")
+  if (typeof cp.next === "string" && cp.next.length > CHECKPOINT_LIMITS.next) bad("next: > 400 символов")
+  for (const k of ["done", "checked", "started", "left"]) {
+    if (cp[k] != null && (typeof cp[k] !== "string" || cp[k].length > CHECKPOINT_LIMITS.field)) bad(`${k}: > 600 символов`)
+  }
+  if (!Array.isArray(cp.problems) || cp.problems.length > CHECKPOINT_LIMITS.problems) bad("problems: > 10")
+  for (const p of cp.problems || []) {
+    if (!p || typeof p.text !== "string" || !p.text || p.text.length > CHECKPOINT_LIMITS.problem) bad("problems[].text: пусто или > 300")
+    if (p && p.task != null && !Number.isInteger(p.task)) bad("problems[].task: не целое")
+  }
+  if (!cp.git || typeof cp.git !== "object") bad("git: обязателен")
+  else {
+    if (typeof cp.git.available !== "boolean") bad("git.available: не bool")
+    if (!Array.isArray(cp.git.files) || cp.git.files.length > CHECKPOINT_LIMITS.maxFiles) bad("git.files: > 50")
+    for (const f of cp.git.files || []) {
+      if (!f || typeof f.p !== "string" || !f.p) bad("git.files[].p: пусто")
+      if (typeof f.s !== "string" || f.s.length !== 2) bad("git.files[].s: не XY")
+      if (typeof f.z !== "number" || f.z < 0) bad("git.files[].z: не число")
+      const exact = typeof f.h === "string" && f.h !== "redacted" && f.h !== "deleted" && f.h !== "unreadable"
+      if (!exact && f.h !== null && !["redacted", "deleted", "unreadable"].includes(f.h)) bad("git.files[].h: неверное")
+      if (exact && !/^[0-9a-f]{16}$/.test(f.h)) bad("git.files[].h: не 16 hex")
+      if (f.i != null && !["redacted", "deleted"].includes(f.i) && !/^[0-9a-f]{16}$/.test(f.i)) bad("git.files[].i: не 16 hex")
+      if ((f.h === null || f.h === "redacted") && f.approx !== CHECKPOINT_APPROX) bad("git.files[].approx: обязателен")
+      if (f.approx != null && f.approx !== CHECKPOINT_APPROX) bad("git.files[].approx: неверное")
+      if (f.i != null && typeof f.i !== "string") bad("git.files[].i: неверное")
+      if (f.o != null && typeof f.o !== "string") bad("git.files[].o: неверное")
+      if (f.m != null && typeof f.m !== "number") bad("git.files[].m: неверное")
+    }
+  }
+  let legacyFinal = false
+  if (final) {
+    if (!cp.finish || typeof cp.finish !== "object") legacyFinal = true
+    else {
+      for (const k of ["tasksBefore", "tasksAfter", "stateBefore", "stateAfter"]) {
+        if (typeof cp.finish[k] !== "string" || !/^[0-9a-f]{64}$/.test(cp.finish[k])) bad(`finish.${k}: не 64 hex`)
+      }
+    }
+  } else if (cp.finish) bad("finish: только у final")
+  return { ok: errors.length === 0, errors, legacyFinal }
+}
+
+export function checkpointPath(root, task, id) {
+  return rel(root, path.join(CHECKPOINT_DIR, String(task), `${id}.json`))
+}
+
+export function listTaskCheckpoints(root, task) {
+  const dir = rel(root, path.join(CHECKPOINT_DIR, String(task)))
+  if (!existsSync(dir)) return { valid: [], invalid: [] }
+  const valid = []
+  const invalid = []
+  for (const name of readdirSync(dir)) {
+    if (!CHECKPOINT_FILE_RE.test(name)) continue
+    const file = path.join(dir, name)
+    let cp
+    try {
+      cp = JSON.parse(readFileSync(file, "utf8"))
+    } catch (err) {
+      invalid.push({ file: name, error: "битый JSON" })
+      continue
+    }
+    const id = name.slice(0, -5)
+    const v = validateCheckpoint(cp, { task })
+    if (v.ok && cp.id === id) valid.push({ ...cp, file: name })
+    else invalid.push({ file: name, error: v.errors.join("; ") || "id не совпадает с именем" })
+  }
+  valid.sort((a, b) => (a.id < b.id ? 1 : a.id > b.id ? -1 : 0))
+  return { valid, invalid }
+}
+
+export function latestCheckpoint(root, task) {
+  return listTaskCheckpoints(root, task).valid[0] || null
+}
+
+function cleanField(value, max, name) {
+  const s = String(value ?? "").replace(/\r?\n/g, " ").trim()
+  if (s.length > max) throw new ProtocolError(`${name}: максимум ${max} символов (получено ${s.length})`)
+  return s
+}
+
+function parseCheckpointArgs(rest) {
+  const args = [...rest]
+  let task = null
+  let status = "in_progress"
+  let next = null
+  let done = null
+  let checked = null
+  let started = null
+  let left = null
+  const problems = []
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]
+    if (/^\d+$/.test(a) && task === null) {
+      task = Number(a)
+      continue
+    }
+    const val = () => {
+      if (i + 1 >= args.length) throw new ProtocolError(`флаг ${a} требует значения`)
+      return args[++i]
+    }
+    if (a === "--next") next = val()
+    else if (a === "--done") done = val()
+    else if (a === "--checked") checked = val()
+    else if (a === "--started") started = val()
+    else if (a === "--left") left = val()
+    else if (a === "--status") status = val()
+    else if (a === "--problem") problems.push({ text: val(), task: null })
+    else if (a === "--problem-task") {
+      if (!problems.length) throw new ProtocolError("--problem-task без предшествующего --problem")
+      const n = Number(val())
+      if (!Number.isInteger(n) || n < 1) throw new ProtocolError("--problem-task: нужен номер задачи")
+      problems[problems.length - 1].task = n
+    } else throw new ProtocolError(`неизвестный флаг checkpoint: ${a}`)
+  }
+  return { task, status, next, done, checked, started, left, problems }
+}
+
+function cmdCheckpointList(root) {
+  const tasks = parseTasks(readText(rel(root, "workflow/TASKS.md"))).filter((t) => t.statusWord !== "ГОТОВА")
+  const lines = ["КОНТРОЛЬНЫЕ ТОЧКИ (workflow/checkpoints)"]
+  let found = 0
+  for (const t of tasks) {
+    const cp = latestCheckpoint(root, t.num)
+    if (!cp) continue
+    found++
+    lines.push(`- №${t.num} · ${fmtClock(cp.createdAt)} · ${cp.status} · ${cp.file}`)
+  }
+  if (!found) lines.push("- нет (у открытых задач контрольных точек нет)")
+  return { code: 0, text: lines.join("\n") }
+}
+
+function createCheckpoint(root, opts) {
+  if (!opts.task) throw new ProtocolError("укажите номер задачи: protocol checkpoint 7 --next \"…\"")
+  return withLock(root, () => {
+    const md = readText(rel(root, "workflow/TASKS.md"))
+    const task = parseTasks(md).find((t) => t.num === opts.task)
+    if (!task) throw new ProtocolError(`задачи №${opts.task} нет в workflow/TASKS.md`)
+    if (task.statusWord === "ГОТОВА") throw new ProtocolError(`задача №${opts.task} уже закрыта`)
+    if (!["in_progress", "blocked", "handoff"].includes(opts.status)) {
+      throw new ProtocolError(`--status: допустимо in_progress | blocked | handoff (final ставит только finish)`)
+    }
+    if (!opts.next || !String(opts.next).trim()) throw new ProtocolError("--next обязателен")
+    const next = cleanField(opts.next, CHECKPOINT_LIMITS.next, "--next")
+    const problems = opts.problems.map((p) => ({
+      text: cleanField(p.text, CHECKPOINT_LIMITS.problem, "--problem"),
+      task: p.task,
+    }))
+    if (problems.length > CHECKPOINT_LIMITS.problems) throw new ProtocolError(`--problem: максимум ${CHECKPOINT_LIMITS.problems}`)
+    const cp = {
+      schema: CHECKPOINT_SCHEMA,
+      id: makeCheckpointId(),
+      task: opts.task,
+      createdAt: nowIsoMs(),
+      engine: ENGINE_VERSION,
+      owner: cleanField(opts.as || process.env.PROTOCOL_OWNER || "agent", CHECKPOINT_LIMITS.owner, "owner"),
+      session: opts.session || process.env.PROTOCOL_SESSION
+        ? cleanField(opts.session || process.env.PROTOCOL_SESSION, CHECKPOINT_LIMITS.session, "session")
+        : undefined,
+      status: opts.status,
+      done: opts.done == null ? undefined : cleanField(opts.done, CHECKPOINT_LIMITS.field, "--done"),
+      checked: opts.checked == null ? undefined : cleanField(opts.checked, CHECKPOINT_LIMITS.field, "--checked"),
+      started: opts.started == null ? undefined : cleanField(opts.started, CHECKPOINT_LIMITS.field, "--started"),
+      left: opts.left == null ? undefined : cleanField(opts.left, CHECKPOINT_LIMITS.field, "--left"),
+      next,
+      problems,
+      git: collectSnapshot(root),
+    }
+    for (const k of Object.keys(cp)) if (cp[k] === undefined) delete cp[k]
+    const v = validateCheckpoint(cp, { task: opts.task })
+    if (!v.ok) throw new ProtocolError(`checkpoint не прошёл валидацию:\n${v.errors.join("\n")}`)
+    const published = publishNew(root, opts.task, cp)
+    const g = published.checkpoint.git
+    const gitLine = g.available
+      ? `Git: ${g.branch} @ ${g.headShort}, грязных файлов ${g.dirtyCount}${g.truncated ? " (список обрезан)" : ""}`
+      : "Git: недоступен (снимок без Git)"
+    const gitFiles = (g.files || []).map((f) => {
+      const old = f.o ? ` ← ${displayPath(f.o)}` : ""
+      return `- ${f.s} ${displayPath(f.p)}${old} · h=${f.h === null ? "null" : f.h}${f.i != null ? " · i=" + f.i : ""}${f.approx ? " · approx=" + f.approx : ""}`
+    })
+    return {
+      code: 0,
+      text: [
+        `Контрольная точка создана: ${path.relative(root, published.path).replace(/\\/g, "/")}`,
+        `id: ${published.checkpoint.id}`,
+        gitLine,
+        ...gitFiles,
+        published.unsafe ? "ВНИМАНИЕ: unsafe rename (CHECKPOINT_ALLOW_UNSAFE_RENAME=1); гарантии атомарности нет." : "",
+        "Правило: LOG/STATUS — в конце задачи; checkpoint — только при значимом прогрессе.",
+      ]
+        .filter(Boolean)
+        .join("\n"),
+    }
+  })
+}
+
+function cmdCheckpoint(root, rest, opts = {}) {
+  const parsed = parseCheckpointArgs(rest)
+  if (!parsed.task) {
+    if (rest.length) throw new ProtocolError("укажите номер задачи: protocol checkpoint 7 --next \"…\"")
+    return cmdCheckpointList(root)
+  }
+  return createCheckpoint(root, { ...parsed, as: opts.as, session: opts.session })
 }
 
 /* ---------------------------------------------------------------- рендер */
@@ -1007,16 +1775,20 @@ export const HELP = `protocol — единый ответ о состоянии 
   node workflow/tools/protocol.mjs claim <N>           взять задачу (TTL 3 ч) + TASKS → В РАБОТЕ
   node workflow/tools/protocol.mjs release <N>         освободить задачу
   node workflow/tools/protocol.mjs finish <N>          закрыть: TASKS → ГОТОВА, шаг плана → done, next пересчёт
+  node workflow/tools/protocol.mjs checkpoint [N]      список точек / создать точку (--next обязателен)
   node workflow/tools/protocol.mjs check               сверка state ↔ TASKS ↔ LOG + бюджет файлов
   node workflow/tools/protocol.mjs prune [--dry]       закрытые >14 дн. → workflow/TASKS-archive.md (последние 10 остаются)
   node workflow/tools/protocol.mjs context [--write]   компактный бриф (--write → workflow/CONTEXT.md)
   node workflow/tools/protocol.mjs sessions            живые сессии OpenCode
-  node --test                          тесты движка (25 проверок, без зависимостей)
+  node --test                          тесты движка (44 проверки, без зависимостей)
 
 Флаги: --force (перехватить чужой активный захват), --as <имя> (кто взял),
        --write (записать workflow/CONTEXT.md), --dry (предпросмотр prune),
        --days N / --keep N (настройки prune).
-Окружение: PROTOCOL_ROOT, PROTOCOL_OWNER, PROTOCOL_TOOL.
+       checkpoint: --next "…" (обязателен), --done/--checked/--started/--left,
+       --problem "…" [--problem-task N] (пара повторяется), --status in_progress|blocked|handoff.
+Окружение: PROTOCOL_ROOT, PROTOCOL_OWNER, PROTOCOL_TOOL, PROTOCOL_SESSION,
+       GIT_EXE (путь к git), CHECKPOINT_ALLOW_UNSAFE_RENAME=1 (только осознанно).
 Бюджеты (check): строка задачи ≤500, TASKS ≤12k, STATUS ≤10k, запись LOG ≤2500, CONTEXT ≤4k.`
 
 /* ----------------------------------------------------------------- main */
@@ -1074,6 +1846,8 @@ export function main(argv = process.argv.slice(2)) {
         })
       case "context":
         return { code: 0, text: cmdContext(root, write) }
+      case "checkpoint":
+        return cmdCheckpoint(root, rest, { as, session })
       case "sessions":
         return { code: 0, text: cmdSessions(root) }
       case "help":

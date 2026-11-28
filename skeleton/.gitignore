@@ -26,6 +26,9 @@ workflow/.protocol.lock/
 # Детали отдельных задач (создаются по мере надобности)
 workflow/tasks/
 
+# Временные файлы checkpoint (сами точки — в git)
+workflow/checkpoints/**/*.tmp
+
 # Секреты и локальные настройки
 .env
 .env.local

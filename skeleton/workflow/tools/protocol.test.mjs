@@ -2,8 +2,10 @@
 /**
  * protocol.test.mjs — тесты движка протокола. Зависимостей нет, нужен только Node.js >= 20.
  *
- *   node --test                       (все тесты; ~2 секунды)
+ *   node --test                       (все тесты; ~11 секунд с Git-сценариями)
  *   node --test workflow/tools/protocol.test.mjs
+ *
+ * Для Git-сценариев задайте GIT_EXE (путь к git.exe), если git не в PATH.
  *
  * Зачем: состояние проекта — это файлы, и ошибка в движке тихо ломает реестр задач.
  * Поэтому claim/finish/check/prune/context проверяются на КОПИИ проекта во временной папке:
@@ -13,8 +15,8 @@
 
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { spawn } from "node:child_process"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs"
+import { spawn, spawnSync } from "node:child_process"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync, cpSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
@@ -65,16 +67,21 @@ const STATE = `{
 }
 `
 
-/** Временная копия проекта: четыре файла протокола, ничего лишнего. */
-function fixture(t) {
-  const dir = mkdtempSync(path.join(os.tmpdir(), "protocol-test-"))
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
+/** Записать четыре файла протокола в готовый каталог. */
+function seedFixture(dir) {
   const wf = path.join(dir, "workflow")
   mkdirSync(wf, { recursive: true })
   writeFileSync(path.join(wf, "TASKS.md"), TASKS)
   writeFileSync(path.join(wf, "STATUS.md"), STATUS)
   writeFileSync(path.join(wf, "LOG.md"), LOG)
   writeFileSync(path.join(wf, "state.json"), STATE)
+}
+
+/** Временная копия проекта: четыре файла протокола, ничего лишнего. */
+function fixture(t) {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "protocol-test-"))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  seedFixture(dir)
   return dir
 }
 
@@ -396,4 +403,343 @@ test("context --write: файл ≤ 4 КБ и без временных файл
   const bytes = Buffer.byteLength(read(dir, "workflow/CONTEXT.md"), "utf8")
   assert.ok(bytes > 0 && bytes <= P.CONTEXT_LIMIT, "CONTEXT " + bytes + " байт")
   assert.deepEqual(tmpLeft(dir), [])
+})
+
+/* ============================================================ Stage 1: checkpoint */
+
+const GIT = process.env.GIT_EXE || "git"
+const GIT_OK = spawnSync(GIT, ["--version"], { encoding: "utf8" }).status === 0
+
+function gitRun(dir, args) {
+  const r = spawnSync(GIT, args, { cwd: dir, encoding: "utf8", windowsHide: true })
+  assert.equal(r.status, 0, `git ${args.join(" ")}: ${r.stderr || r.stdout}`)
+  return r.stdout
+}
+
+let GIT_TEMPLATE = null
+function gitTemplate() {
+  if (GIT_TEMPLATE) return GIT_TEMPLATE
+  const dir = mkdtempSync(path.join(os.tmpdir(), "protocol-git-template-"))
+  seedFixture(dir)
+  mkdirSync(path.join(dir, "src"), { recursive: true })
+  writeFileSync(path.join(dir, "README.md"), "init\n")
+  gitRun(dir, ["init", "-q"])
+  gitRun(dir, ["config", "user.email", "test@example.com"])
+  gitRun(dir, ["config", "user.name", "Protocol Test"])
+  gitRun(dir, ["add", "-A"])
+  gitRun(dir, ["commit", "-qm", "init"])
+  GIT_TEMPLATE = dir
+  process.once("exit", () => {
+    try {
+      rmSync(dir, { recursive: true, force: true })
+    } catch {}
+  })
+  return dir
+}
+
+/** Копия проекта + настоящий git-репозиторий (шаблон репозитория копируется целиком). */
+function gitFixture(t) {
+  if (!GIT_OK) {
+    t.skip("git не найден: задайте GIT_EXE или добавьте git в PATH")
+    return null
+  }
+  const template = gitTemplate()
+  const dir = mkdtempSync(path.join(os.tmpdir(), "protocol-test-"))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  cpSync(template, dir, { recursive: true })
+  return dir
+}
+
+const pointFiles = (dir, task) => {
+  const d = path.join(dir, "workflow/checkpoints", String(task))
+  return existsSync(d) ? readdirSync(d).filter((f) => P.CHECKPOINT_FILE_RE.test(f)) : []
+}
+const pointTmp = (dir, task) => {
+  const d = path.join(dir, "workflow/checkpoints", String(task))
+  return existsSync(d) ? readdirSync(d).filter((f) => f.endsWith(".tmp")) : []
+}
+const readPoint = (dir, task) => JSON.parse(readFileSync(path.join(dir, "workflow/checkpoints", String(task), pointFiles(dir, task)[0]), "utf8"))
+
+test("checkpoint: старый проект без каталога точек — список не падает", (t) => {
+  const res = run(fixture(t), "checkpoint")
+  assert.equal(res.code, 0, res.text)
+  assert.match(res.text, /нет/)
+})
+
+test("checkpoint: создаёт точку, схема валидна, Git-снимок без служебных файлов", (t) => {
+  const dir = gitFixture(t)
+  if (!dir) return
+  writeFileSync(path.join(dir, "src/app.js"), "const x = 1\n")
+  const res = run(dir, "checkpoint", "1", "--next", "дописать app.js")
+  assert.equal(res.code, 0, res.text)
+  const files = pointFiles(dir, 1)
+  assert.equal(files.length, 1)
+  const cp = readPoint(dir, 1)
+  const v = P.validateCheckpoint(cp, { task: 1 })
+  assert.equal(v.ok, true, v.errors.join("; "))
+  assert.equal(cp.next, "дописать app.js")
+  assert.equal(cp.git.available, true)
+  assert.ok(cp.git.files.some((f) => f.p === "src/app.js"))
+  assert.ok(!cp.git.files.some((f) => P.isProtocolPath(f.p)))
+  assert.deepEqual(pointTmp(dir, 1), [], "временных файлов быть не должно")
+})
+
+test("checkpoint: история append-only, старые точки не меняются; список показывает последнюю", (t) => {
+  const dir = gitFixture(t)
+  if (!dir) return
+  const a = run(dir, "checkpoint", "1", "--next", "шаг 1")
+  assert.equal(a.code, 0, a.text)
+  const first = pointFiles(dir, 1)[0]
+  const before = readFileSync(path.join(dir, "workflow/checkpoints/1", first), "utf8")
+  const b = run(dir, "checkpoint", "1", "--next", "шаг 2")
+  assert.equal(b.code, 0, b.text)
+  assert.equal(pointFiles(dir, 1).length, 2)
+  assert.equal(readFileSync(path.join(dir, "workflow/checkpoints/1", first), "utf8"), before)
+  const list = run(dir, "checkpoint")
+  assert.equal(list.code, 0, list.text)
+  assert.match(list.text, /№1/)
+  assert.match(list.text, /шаг 2|in_progress/)
+})
+
+test("checkpoint: --next обязателен, final запрещён, --problem-task привязан к последней проблеме", (t) => {
+  const dir = gitFixture(t)
+  if (!dir) return
+  const noNext = run(dir, "checkpoint", "1")
+  assert.equal(noNext.code, 1)
+  assert.match(noNext.text, /--next обязателен/)
+  const final = run(dir, "checkpoint", "1", "--next", "x", "--status", "final")
+  assert.equal(final.code, 1)
+  assert.match(final.text, /final ставит только finish/)
+  const closed = run(dir, "checkpoint", "2", "--next", "x")
+  assert.equal(closed.code, 1)
+  assert.match(closed.text, /уже закрыта/)
+  const ok = run(dir, "checkpoint", "1", "--next", "x", "--problem", "p1", "--problem", "p2", "--problem-task", "2")
+  assert.equal(ok.code, 0, ok.text)
+  const cp = readPoint(dir, 1)
+  assert.deepEqual(cp.problems, [{ text: "p1", task: null }, { text: "p2", task: 2 }])
+})
+
+test("checkpoint: три процесса — три валидные точки, без .tmp и lock", async (t) => {
+  const dir = gitFixture(t)
+  if (!dir) return
+  const results = await Promise.all([0, 1, 2].map((i) => runProcess(dir, ["checkpoint", "1", "--next", `шаг ${i}`])))
+  for (const r of results) assert.equal(r.code, 0, r.text)
+  assert.equal(pointFiles(dir, 1).length, 3)
+  for (const f of pointFiles(dir, 1)) {
+    const cp = JSON.parse(readFileSync(path.join(dir, "workflow/checkpoints/1", f), "utf8"))
+    assert.equal(P.validateCheckpoint(cp, { task: 1 }).ok, true)
+  }
+  assert.deepEqual(pointTmp(dir, 1), [])
+  assert.equal(existsSync(lockDir(dir)), false)
+})
+
+test("checkpoint: .tmp игнорируется и не считается точкой", (t) => {
+  const dir = gitFixture(t)
+  if (!dir) return
+  mkdirSync(path.join(dir, "workflow/checkpoints/1"), { recursive: true })
+  writeFileSync(path.join(dir, "workflow/checkpoints/1/.orphan.tmp"), "{}")
+  const res = run(dir, "checkpoint", "1", "--next", "x")
+  assert.equal(res.code, 0, res.text)
+  assert.equal(pointFiles(dir, 1).length, 1)
+  assert.ok(pointTmp(dir, 1).includes(".orphan.tmp"))
+})
+
+test("checkpoint: EEXIST подбирает новый id, существующий final не перезаписывается", (t) => {
+  const dir = gitFixture(t)
+  if (!dir) return
+  mkdirSync(path.join(dir, "workflow/checkpoints/1"), { recursive: true })
+  const fixed = "20260101T000000000-deadbeef"
+  const old = path.join(dir, "workflow/checkpoints/1", fixed + ".json")
+  writeFileSync(old, "OLD")
+  const cp = { schema: 1, id: fixed, task: 1, next: "x", status: "in_progress" }
+  const published = P.publishNew(dir, 1, cp, { now: new Date("2026-01-01T00:00:00"), randomSuffix: () => "cafebabe" })
+  assert.notEqual(published.checkpoint.id, fixed)
+  assert.equal(readFileSync(old, "utf8"), "OLD")
+  assert.ok(existsSync(published.path))
+})
+
+test("diff: повторная правка уже грязного файла видна по h", (t) => {
+  const dir = gitFixture(t)
+  if (!dir) return
+  writeFileSync(path.join(dir, "src/app.js"), "one\n")
+  gitRun(dir, ["add", "src/app.js"])
+  gitRun(dir, ["commit", "-qm", "add app"])
+  writeFileSync(path.join(dir, "src/app.js"), "two\n")
+  assert.equal(run(dir, "checkpoint", "1", "--next", "x").code, 0)
+  const cp = readPoint(dir, 1)
+  writeFileSync(path.join(dir, "src/app.js"), "three\n")
+  const diff = P.diffSnapshot(cp.git, P.collectSnapshot(dir))
+  assert.ok(diff.changed.includes("src/app.js"), JSON.stringify(diff))
+})
+
+test("diff: staged-only виден по i, untracked/delete различаются", (t) => {
+  const dir = gitFixture(t)
+  if (!dir) return
+  writeFileSync(path.join(dir, "src/app.js"), "one\n")
+  gitRun(dir, ["add", "src/app.js"])
+  gitRun(dir, ["commit", "-qm", "add app"])
+  writeFileSync(path.join(dir, "src/app.js"), "two\n")
+  assert.equal(run(dir, "checkpoint", "1", "--next", "x").code, 0)
+  const cp = readPoint(dir, 1)
+  gitRun(dir, ["add", "src/app.js"])
+  writeFileSync(path.join(dir, "src/untracked file.txt"), "u\n")
+  const diff = P.diffSnapshot(cp.git, P.collectSnapshot(dir))
+  assert.ok(diff.stagedChanged.includes("src/app.js"), JSON.stringify(diff))
+  assert.ok(diff.added.includes("src/untracked file.txt"), JSON.stringify(diff))
+})
+
+test("snapshot: h=null + approx для большого файла; изменение при тех же z/m — unknown", (t) => {
+  const dir = gitFixture(t)
+  if (!dir) return
+  const bigPath = path.join(dir, "src/big.bin")
+  const size = P.CHECKPOINT_LIMITS.maxFileBytes + 1
+  const fixed = new Date(Math.floor(Date.now() / 1000) * 1000)
+  writeFileSync(bigPath, Buffer.alloc(size, 1))
+  utimesSync(bigPath, fixed, fixed)
+  assert.equal(run(dir, "checkpoint", "1", "--next", "x").code, 0)
+  const cp = readPoint(dir, 1)
+  const big = cp.git.files.find((f) => f.p === "src/big.bin")
+  assert.equal(big.h, null)
+  assert.equal(big.approx, P.CHECKPOINT_APPROX)
+  writeFileSync(bigPath, Buffer.alloc(size, 2))
+  utimesSync(bigPath, fixed, fixed)
+  const diff = P.diffSnapshot(cp.git, P.collectSnapshot(dir))
+  assert.ok(diff.unknown.includes("src/big.bin"), JSON.stringify(diff))
+  assert.ok(!diff.changed.includes("src/big.bin"))
+})
+
+test("snapshot: без Git available=false; fallback-пути хешируются", (t) => {
+  const dir = gitFixture(t)
+  if (!dir) return
+  const p = path.join(dir, "src/no-git.txt")
+  writeFileSync(p, "x\n")
+  const prev = process.env.GIT_EXE
+  process.env.GIT_EXE = "__definitely_missing_git__"
+  try {
+    const snap = P.collectSnapshot(dir, ["src/no-git.txt"])
+    assert.equal(snap.available, false)
+    assert.equal(snap.files[0].p, "src/no-git.txt")
+    assert.equal(snap.files[0].h.length, 16)
+  } finally {
+    if (prev === undefined) delete process.env.GIT_EXE
+    else process.env.GIT_EXE = prev
+  }
+})
+
+test("snapshot: секреты не читаются, h=redacted + approx", (t) => {
+  const dir = gitFixture(t)
+  if (!dir) return
+  const secret = "SECRET_TOKEN=super-secret-value\n"
+  writeFileSync(path.join(dir, ".env"), secret)
+  gitRun(dir, ["add", ".env"])
+  gitRun(dir, ["commit", "-qm", "secret"])
+  writeFileSync(path.join(dir, ".env"), secret + "MORE=1\n")
+  const res = run(dir, "checkpoint", "1", "--next", "x")
+  assert.equal(res.code, 0, res.text)
+  assert.doesNotMatch(res.text, /super-secret-value/)
+  const raw = readFileSync(path.join(dir, "workflow/checkpoints/1", pointFiles(dir, 1)[0]), "utf8")
+  assert.doesNotMatch(raw, /super-secret-value/)
+  const cp = JSON.parse(raw)
+  const f = cp.git.files.find((x) => x.p === ".env")
+  assert.equal(f.h, "redacted")
+  assert.equal(f.approx, P.CHECKPOINT_APPROX)
+})
+
+test("publishNew: ENOSYS fail-closed без opt-in", (t) => {
+  const dir = fixture(t)
+  const cp = { schema: 1, id: "20260101T000000000-aaaaaaaa", task: 1, next: "x", status: "in_progress" }
+  const enosys = () => {
+    const e = new Error("no hardlink")
+    e.code = "ENOSYS"
+    throw e
+  }
+  assert.throws(() => P.publishNew(dir, 1, cp, { linkSync: enosys }), /CHECKPOINT_FS_NO_HARDLINK/)
+  assert.equal(pointFiles(dir, 1).length, 0)
+  assert.deepEqual(pointTmp(dir, 1), [])
+})
+
+test("publishNew: ENOSYS + opt-in создаёт final с предупреждением unsafe", (t) => {
+  const dir = fixture(t)
+  const cp = { schema: 1, id: "20260101T000000000-bbbbbbbb", task: 1, next: "x", status: "in_progress" }
+  const enosys = () => {
+    const e = new Error("no hardlink")
+    e.code = "ENOSYS"
+    throw e
+  }
+  const published = P.publishNew(dir, 1, cp, { linkSync: enosys, allowUnsafe: true })
+  assert.equal(published.unsafe, true)
+  assert.ok(existsSync(published.path))
+  assert.equal(JSON.parse(readFileSync(published.path, "utf8")).id, published.checkpoint.id)
+})
+
+test("publishNew: существующий final не перезаписывается и при opt-in", (t) => {
+  const dir = fixture(t)
+  mkdirSync(path.join(dir, "workflow/checkpoints/1"), { recursive: true })
+  const fixed = "20260101T000000000-cccccccc"
+  const old = path.join(dir, "workflow/checkpoints/1", fixed + ".json")
+  writeFileSync(old, "OLD")
+  const cp = { schema: 1, id: fixed, task: 1, next: "x", status: "in_progress" }
+  const enosys = () => {
+    const e = new Error("no hardlink")
+    e.code = "ENOSYS"
+    throw e
+  }
+  const published = P.publishNew(dir, 1, cp, { linkSync: enosys, allowUnsafe: true, randomSuffix: () => "dddddddd" })
+  assert.notEqual(published.checkpoint.id, fixed)
+  assert.equal(readFileSync(old, "utf8"), "OLD")
+})
+
+test("publishNew: временная EPERM не уходит в unsafe fallback", (t) => {
+  const dir = fixture(t)
+  const cp = { schema: 1, id: "20260101T000000000-eeeeeeee", task: 1, next: "x", status: "in_progress" }
+  let calls = 0
+  const eperm = () => {
+    calls++
+    const e = new Error("busy")
+    e.code = "EPERM"
+    throw e
+  }
+  assert.throws(() => P.publishNew(dir, 1, cp, { linkSync: eperm, allowUnsafe: true }), /после 3 попыток/)
+  assert.equal(calls, 3)
+  assert.equal(pointFiles(dir, 1).length, 0)
+})
+
+test("parseGitStatus/parseLsFiles: NUL, пробелы, табы, переводы строк, R/C/D/MM, кириллица", () => {
+  const status = Buffer.from(
+    " M a b.txt\0?? a\tb\0R  new\nname\0old\nname\0D  del\0MM both\0?? кириллица.txt\0",
+    "utf8",
+  )
+  const rows = P.parseGitStatus(status)
+  assert.deepEqual(rows.map((r) => r.p), ["a b.txt", "a\tb", "new\nname", "del", "both", "кириллица.txt"])
+  assert.equal(rows[2].o, "old\nname")
+  const ls = P.parseLsFiles(Buffer.from("100644 abcdef 0\ta b\tc\0", "utf8"))
+  assert.equal(ls.get("a b\tc"), "abcdef")
+})
+
+test("checkpoint: фактический git mv даёт p=новый, o=старый", (t) => {
+  const dir = gitFixture(t)
+  if (!dir) return
+  const old = "src/старое имя.txt"
+  const neu = "src/новое имя.txt"
+  writeFileSync(path.join(dir, old), "x\n")
+  gitRun(dir, ["add", old])
+  gitRun(dir, ["commit", "-qm", "old name"])
+  gitRun(dir, ["mv", old, neu])
+  const snap = P.collectSnapshot(dir)
+  const row = snap.files.find((f) => f.p === neu)
+  assert.ok(row, JSON.stringify(snap.files))
+  assert.equal(row.o, old)
+})
+
+test("checkpoint: путь с пробелом и кириллицей сохраняется без trim", (t) => {
+  const dir = gitFixture(t)
+  if (!dir) return
+  const p = "src/файл с пробелом.txt"
+  writeFileSync(path.join(dir, p), "x\n")
+  gitRun(dir, ["add", p])
+  assert.equal(run(dir, "checkpoint", "1", "--next", "x").code, 0)
+  const cp = readPoint(dir, 1)
+  const row = cp.git.files.find((f) => f.p === p)
+  assert.ok(row, JSON.stringify(cp.git.files))
+  assert.equal(row.i.length, 16, "i должен быть из git ls-files для пути с пробелом")
 })
