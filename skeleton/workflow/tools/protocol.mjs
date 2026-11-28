@@ -112,7 +112,11 @@ const lockWaitMs = () => {
 }
 
 const LOG_HEAD_ENTRIES = 3
-const STATUS_WORDS = ["СВОБОДНА", "В РАБОТЕ", "ПЕРЕХВАЧЕНА", "ГОТОВА"]
+export const TASK_STATUS_EARLY = "ЗАВЕРШЕНА ДОСРОЧНО"
+const STATUS_WORDS = ["СВОБОДНА", "В РАБОТЕ", "ПЕРЕХВАЧЕНА", "ГОТОВА", TASK_STATUS_EARLY]
+/** Оба статуса закрытые; early — без отметки о фактическом выполнении. */
+export const isClosedTask = (word) => word === "ГОТОВА" || word === TASK_STATUS_EARLY
+export const isStepClosed = (s) => Boolean(s && (s.status === "done" || s.status === "completed_early"))
 
 /* ------------------------------------------------------------------ база */
 
@@ -542,6 +546,7 @@ export const isProtocolPath = (p) => {
     n.startsWith("workflow/.protocol.lock/") ||
     n.startsWith("workflow/claims/") ||
     n.startsWith("workflow/sessions/") ||
+    n.startsWith("workflow/recovery/") ||
     n.startsWith("workflow/tasks/")
   )
 }
@@ -1061,7 +1066,7 @@ function parseCheckpointArgs(rest) {
 }
 
 function cmdCheckpointList(root) {
-  const tasks = parseTasks(readText(rel(root, "workflow/TASKS.md"))).filter((t) => t.statusWord !== "ГОТОВА")
+  const tasks = parseTasks(readText(rel(root, "workflow/TASKS.md"))).filter((t) => !isClosedTask(t.statusWord))
   const lines = ["КОНТРОЛЬНЫЕ ТОЧКИ (workflow/checkpoints)"]
   let found = 0
   for (const t of tasks) {
@@ -1080,7 +1085,7 @@ function createCheckpoint(root, opts) {
     const md = readText(rel(root, "workflow/TASKS.md"))
     const task = parseTasks(md).find((t) => t.num === opts.task)
     if (!task) throw new ProtocolError(`задачи №${opts.task} нет в workflow/TASKS.md`)
-    if (task.statusWord === "ГОТОВА") throw new ProtocolError(`задача №${opts.task} уже закрыта`)
+    if (isClosedTask(task.statusWord)) throw new ProtocolError(`задача №${opts.task} уже закрыта`)
     if (!["in_progress", "blocked", "handoff"].includes(opts.status)) {
       throw new ProtocolError(`--status: допустимо in_progress | blocked | handoff (final ставит только finish)`)
     }
@@ -1147,6 +1152,590 @@ function cmdCheckpoint(root, rest, opts = {}) {
   return createCheckpoint(root, { ...parsed, as: opts.as, session: opts.session })
 }
 
+/* --------------------------------------------------------------- recovery */
+
+export const RECOVERY_DIR = "workflow/recovery"
+export const RECOVERY_SCHEMA = 1
+export const RECOVERY_ACTIONS = ["continue", "leave", "cancel", "completed_early"]
+export const RECOVERY_STATUSES = ["active", "consumed", "applied", "refused"]
+
+export function recoveryDir(root) {
+  return rel(root, RECOVERY_DIR)
+}
+
+export function recoveryPath(root, task) {
+  return rel(root, path.join(RECOVERY_DIR, `${task}.json`))
+}
+
+/**
+ * Решение пользователя. Отсутствие файла — null; повреждение — запись с invalid:true.
+ * Повреждённое решение НЕ даёт права на работу (fail-closed).
+ */
+export function readRecovery(root, task) {
+  const p = recoveryPath(root, task)
+  if (!existsSync(p)) return null
+  let data
+  try {
+    data = JSON.parse(readFileSync(p, "utf8"))
+  } catch {
+    return { task, action: null, status: null, invalid: true, error: "битый JSON", file: p }
+  }
+  const bad = (error) => ({
+    task,
+    ...(data && typeof data === "object" && !Array.isArray(data) ? data : {}),
+    invalid: true,
+    error,
+    file: p,
+  })
+  if (!data || typeof data !== "object" || Array.isArray(data)) return bad("решение не объект")
+  if (data.schema !== RECOVERY_SCHEMA) return bad("schema должен быть 1")
+  if (!Number.isInteger(data.task) || data.task !== task) return bad("task не совпадает с файлом")
+  if (!RECOVERY_ACTIONS.includes(data.action)) return bad("action: неверное значение")
+  if (!RECOVERY_STATUSES.includes(data.status)) return bad("status: неверное значение")
+  return { ...data, invalid: false }
+}
+
+export function listRecovery(root) {
+  const dir = recoveryDir(root)
+  if (!existsSync(dir)) return []
+  const out = []
+  for (const file of readdirSync(dir)) {
+    if (!file.endsWith(".json")) continue
+    const n = Number(file.slice(0, -5))
+    if (!Number.isInteger(n) || n < 1) continue
+    out.push(readRecovery(root, n))
+  }
+  return out.sort((a, b) => a.task - b.task)
+}
+
+/** Атомарная запись; вызывается только под withLock. */
+export function writeRecovery(root, task, data) {
+  const rec = {
+    schema: RECOVERY_SCHEMA,
+    task,
+    action: data.action,
+    status: data.status,
+    decidedAt: data.decidedAt || nowIso(),
+    checkpointId: data.checkpointId || null,
+    note: cleanField(data.note || "", 600, "note"),
+    cancel: data.cancel || null,
+    completedEarly: data.completedEarly || null,
+  }
+  writeJson(recoveryPath(root, task), rec)
+  return rec
+}
+
+/**
+ * Состояние задачи: none / needs_decision / left / claimed_working.
+ * Continue не живёт в active: разрешение сразу consumed и привязано к checkpointId.
+ * Истёкший claim не считается активным и решение не даёт.
+ */
+export function recoveryState(root, task, now = Date.now()) {
+  const row = parseTasks(readText(rel(root, "workflow/TASKS.md"))).find((t) => t.num === task)
+  if (!row || isClosedTask(row.statusWord)) return "none"
+  const rec = readRecovery(root, task)
+  if (rec && rec.invalid) return "needs_decision"
+  if (rec && rec.action === "completed_early") return "none"
+  if (rec && rec.action === "leave" && rec.status === "active") return "left"
+  const points = listTaskCheckpoints(root, task)
+  const cp = points.valid[0] || null
+  const activeClaim = listClaims(root, now).some((c) => c.task === task && c.active)
+  if (rec && rec.action === "continue" && rec.status === "consumed" && activeClaim) {
+    const bound = cp ? rec.checkpointId === cp.id : true
+    if (bound) return "claimed_working"
+  }
+  if (points.invalid.length || cp || activeClaim) return "needs_decision"
+  return "none"
+}
+
+/** Все открытые задачи, которые требуют решения или уже имеют решение. */
+export function detectRecovery(root, now = Date.now()) {
+  const tasks = parseTasks(readText(rel(root, "workflow/TASKS.md"))).filter((t) => !isClosedTask(t.statusWord))
+  const out = []
+  for (const t of tasks) {
+    const state = recoveryState(root, t.num, now)
+    if (state !== "none") out.push({ task: t.num, state, title: t.title, statusWord: t.statusWord })
+  }
+  return out.sort((a, b) => a.task - b.task)
+}
+
+/** Гейт применяется только к задачам, у которых есть точка или решение (Stage 1 — без изменений). */
+function hasRecoveryContext(root, task) {
+  const rec = readRecovery(root, task)
+  const points = listTaskCheckpoints(root, task)
+  return Boolean(rec || points.valid.length || points.invalid.length)
+}
+
+export function assertDecisionForWork(root, task, now = Date.now()) {
+  const state = recoveryState(root, task, now)
+  if (state === "needs_decision") {
+    throw new ProtocolError(
+      `задача №${task}: ТРЕБУЕТСЯ РЕШЕНИЕ — recover ${task} --details. Продолжение без решения запрещено`,
+      2,
+    )
+  }
+  if (state === "left") {
+    throw new ProtocolError(
+      `задача №${task}: отложена через recover ${task} --leave. Для продолжения нужно новое решение: recover ${task} --continue`,
+      2,
+    )
+  }
+}
+
+function recoveryBlock(root, limit = 5) {
+  const items = detectRecovery(root)
+  const lines = ["ВОССТАНОВЛЕНИЕ (решение пользователя)"]
+  if (!items.length) {
+    lines.push("- нет")
+    return lines
+  }
+  for (const it of items.slice(0, limit)) {
+    if (it.state === "needs_decision") lines.push(`- №${it.task}: ТРЕБУЕТСЯ РЕШЕНИЕ — recover ${it.task} --details`)
+    else if (it.state === "left") lines.push(`- №${it.task}: ОТЛОЖЕНА — recover ${it.task} --details`)
+    else lines.push(`- №${it.task}: в работе после Continue — recover ${it.task} --details`)
+  }
+  if (items.length > limit) lines.push(`- … и ещё ${items.length - limit}: recover <N> --details`)
+  lines.push("Отчёт не продолжает работу; решение принимает пользователь.")
+  return lines
+}
+
+/* ----------------------------------------------------------- safe cancel */
+
+function cancelText(task, plan, applied) {
+  const lines = [`ОТМЕНА №${task}${applied ? " — ВЫПОЛНЕНА" : " — ПЛАН (ничего не изменено)"}`]
+  if (plan.ok) {
+    lines.push("Статус: SAFE")
+    lines.push(`- восстановить tracked (git restore --worktree): ${plan.tracked.map((x) => x.p).join(", ") || "нет"}`)
+    lines.push(`- удалить untracked (только точные пути): ${plan.untracked.map((x) => x.p).join(", ") || "нет"}`)
+    lines.push("TASKS/state/LOG/коммиты и checkpoint не трогаются.")
+    if (!applied) lines.push(`Применить: recover ${task} --cancel --apply${plan.untracked.length ? " " + plan.untracked.map((x) => `--confirm-untracked "${x.p}"`).join(" ") : ""}`)
+  } else {
+    lines.push("Статус: REFUSED — изменения не вносятся")
+    for (const r of plan.reasons) lines.push(`- ${r}`)
+  }
+  return lines.join("\n")
+}
+
+/**
+ * План безопасной отмены: только то, что можно откатить точными действиями.
+ * staged / dirty-at-checkpoint / HEAD/branch mismatch / чужие захваты и сессии — отказ.
+ */
+export function cancelPlan(root, task, confirms = [], now = Date.now()) {
+  const md = readText(rel(root, "workflow/TASKS.md"))
+  const row = parseTasks(md).find((t) => t.num === task)
+  if (!row) throw new ProtocolError(`задачи №${task} нет в workflow/TASKS.md`)
+  if (isClosedTask(row.statusWord)) throw new ProtocolError(`задача №${task} уже закрыта`)
+  const reasons = []
+  const points = listTaskCheckpoints(root, task)
+  if (!points.valid.length) {
+    reasons.push("нет валидной контрольной точки — нечего откатывать")
+    return { ok: false, reasons, tracked: [], untracked: [], confirms: [...confirms] }
+  }
+  const cp = points.valid[0]
+  const snap = collectSnapshot(root)
+  const diff = cp.git ? diffSnapshot(cp.git, snap) : null
+  if (!cp.git || !cp.git.available || !diff) reasons.push("checkpoint без Git-снимка — отмена небезопасна")
+  if (diff && (diff.headMoved || diff.branchChanged)) reasons.push("HEAD или ветка изменились с момента checkpoint")
+  for (const f of cp.git && Array.isArray(cp.git.files) ? cp.git.files : []) {
+    if (f.approx || f.h === null || f.h === "redacted" || f.h === "unreadable") {
+      reasons.push(`dirty-at-checkpoint (нет точного baseline): ${f.p}`)
+    }
+  }
+  const others = listClaims(root, now).filter((c) => c.active && c.task !== task)
+  if (others.length) reasons.push(`активные захваты других задач: ${others.map((c) => "№" + c.task).join(", ")}`)
+  const sessions = listSessions(root, now)
+  if (sessions.length) reasons.push("есть живые сессии OpenCode — отмена возможна только после их завершения")
+
+  if (diff) {
+    for (const p of [...diff.stagedChanged, ...diff.restaged]) reasons.push(`staged в checkpoint — отмена не поддерживается: ${p}`)
+    for (const p of [...diff.unknown, ...diff.approxChanged]) reasons.push(`нет точного сравнения: ${p}`)
+  }
+
+  const nowMap = new Map((snap.files || []).map((f) => [f.p, f]))
+  const cpMap = new Map(((cp.git && cp.git.files) || []).map((f) => [f.p, f]))
+  const tracked = []
+  const untracked = []
+  const consider = (p) => {
+    if (!p || isProtocolPath(p) || isSecretPath(p) || !inside(root, p)) {
+      reasons.push(`путь вне проекта или служебный: ${p}`)
+      return
+    }
+    if (cpMap.has(p)) {
+      reasons.push(`файл уже был грязным в checkpoint: ${p}`)
+      return
+    }
+    const e = nowMap.get(p)
+    if (!e || e.h === null || e.approx || e.h === "unreadable" || e.h === "redacted") {
+      reasons.push(`нет точного текущего снимка: ${p}`)
+      return
+    }
+    const code = String(e.s || "")
+    if (code !== "??" && /^[MADRCU]/.test(code)) {
+      reasons.push(`staged в checkpoint — отмена не поддерживается: ${p}`)
+      return
+    }
+    const item = { p, h: e.h, z: e.z, i: e.i, s: e.s, m: e.m }
+    if (String(e.s || "").includes("?")) {
+      if (!confirms.includes(p)) reasons.push(`untracked ${p}: нужно --confirm-untracked "${p}"`)
+      else untracked.push(item)
+    } else {
+      tracked.push(item)
+    }
+  }
+  if (diff) for (const p of [...diff.changed, ...diff.added]) consider(p)
+  if (!tracked.length && !untracked.length && !reasons.length) reasons.push("нет изменений после checkpoint — отменять нечего")
+  return { ok: reasons.length === 0, reasons, tracked, untracked, confirms: [...confirms], cp }
+}
+
+/** Повторная проверка + применение. Любая неопределённость → code 3, ноль изменений. */
+export function applyCancel(root, task, plan, opts = {}) {
+  const extra = Array.isArray(opts.confirm) ? opts.confirm : []
+  const confirms = [...(plan.confirms || []), ...extra]
+  return withLock(root, () => {
+    const fresh = cancelPlan(root, task, confirms)
+    if (!fresh.ok) return { code: 3, text: cancelText(task, fresh, false) }
+    const expected = [...plan.tracked, ...plan.untracked]
+    const actual = [...fresh.tracked, ...fresh.untracked]
+    const same =
+      expected.length === actual.length &&
+      actual.every((a) => {
+        const b = expected.find((x) => x.p === a.p)
+        return b && b.h === a.h && b.z === a.z && b.m === a.m && b.i === a.i
+      })
+    if (!same) {
+      const drift = { ok: false, reasons: ["файлы изменились после плана отмены — повторите recover --cancel"], tracked: [], untracked: [] }
+      return { code: 3, text: cancelText(task, drift, false) }
+    }
+
+    for (const item of fresh.tracked) {
+      const abs = inside(root, item.p)
+      if (!abs || isProtocolPath(item.p) || isSecretPath(item.p)) {
+        return { code: 3, text: cancelText(task, { ok: false, reasons: ["ненадёжный путь: " + item.p], tracked: [], untracked: [] }, false) }
+      }
+      const r = runGit(root, ["restore", "--worktree", "--", item.p])
+      if (!r.ok) {
+        return { code: 3, text: cancelText(task, { ok: false, reasons: ["git restore не удался: " + (r.stderr || item.p)], tracked: [], untracked: [] }, false) }
+      }
+    }
+
+    for (const item of fresh.untracked) {
+      if (!confirms.includes(item.p)) {
+        return { code: 3, text: cancelText(task, { ok: false, reasons: ["нет подтверждения: " + item.p], tracked: [], untracked: [] }, false) }
+      }
+      const abs = inside(root, item.p)
+      if (!abs || isProtocolPath(item.p) || isSecretPath(item.p)) {
+        return { code: 3, text: cancelText(task, { ok: false, reasons: ["ненадёжный путь: " + item.p], tracked: [], untracked: [] }, false) }
+      }
+      let st
+      try {
+        st = lstatSync(abs)
+      } catch {
+        return { code: 3, text: cancelText(task, { ok: false, reasons: ["файл исчез: " + item.p], tracked: [], untracked: [] }, false) }
+      }
+      if (!st.isFile()) {
+        return { code: 3, text: cancelText(task, { ok: false, reasons: ["не обычный файл: " + item.p], tracked: [], untracked: [] }, false) }
+      }
+      const buf = readFileSync(abs)
+      if (hash16(buf) !== item.h || buf.length !== item.z) {
+        return { code: 3, text: cancelText(task, { ok: false, reasons: ["файл изменился после проверки: " + item.p], tracked: [], untracked: [] }, false) }
+      }
+      unlinkSync(abs)
+    }
+
+    writeRecovery(root, task, {
+      action: "cancel",
+      status: "applied",
+      checkpointId: fresh.cp ? fresh.cp.id : null,
+      note: "отмена применена",
+      cancel: { tracked: fresh.tracked.map((x) => x.p), untracked: fresh.untracked.map((x) => x.p) },
+    })
+    return { code: 0, text: cancelText(task, fresh, true) }
+  })
+}
+
+/* ----------------------------------------------------------- recover CLI */
+
+/** Чита-only отчёт: без записи, без запуска тестов, только сохранённые данные. */
+export function recoveryDetails(root, task) {
+  const md = readText(rel(root, "workflow/TASKS.md"))
+  const row = parseTasks(md).find((t) => t.num === task)
+  if (!row) throw new ProtocolError(`задачи №${task} нет в workflow/TASKS.md`)
+  const state = recoveryState(root, task)
+  const rec = readRecovery(root, task)
+  const points = listTaskCheckpoints(root, task)
+  const cp = points.valid[0] || null
+  const lines = [
+    `ВОССТАНОВЛЕНИЕ №${task}`,
+    `Задача: ${clip(row.title, 150)} · ${row.statusWord}`,
+    `Состояние: ${state}${rec && rec.invalid ? " (решение повреждено: " + rec.error + ")" : ""}`,
+  ]
+  if (rec && !rec.invalid) {
+    lines.push(`Решение: ${rec.action} / ${rec.status} (${rec.decidedAt || "?"})`)
+    if (rec.note) lines.push(`  заметка: ${clip(rec.note, 300)}`)
+  }
+  if (points.invalid.length) lines.push(`Битых контрольных точек: ${points.invalid.length}`)
+  if (!cp) {
+    lines.push("Контрольной точки нет.")
+  } else {
+    lines.push(
+      `ПОСЛЕДНЯЯ ТОЧКА: ${cp.file} · ${fmtClock(cp.createdAt)} · ${cp.status} · ${cp.id}`,
+      `- next: ${clip(cp.next, 400)}`,
+    )
+    for (const k of ["done", "checked", "started", "left"]) {
+      if (cp[k]) lines.push(`- ${k}: ${clip(cp[k], 600)}`)
+    }
+    if (cp.problems && cp.problems.length) {
+      for (const p of cp.problems) lines.push(`- проблема: ${clip(p.text, 300)}${p.task ? " (задача №" + p.task + ")" : ""}`)
+    }
+    const snap = collectSnapshot(root)
+    const d = diffSnapshot(cp.git, snap)
+    lines.push("GIT-ДРЕЙФ")
+    lines.push(`- Git: ${cp.git && cp.git.available ? `${cp.git.branch} @ ${cp.git.headShort}` : "недоступен"}`)
+    if (d.headMoved) lines.push("- HEAD изменился")
+    if (d.branchChanged) lines.push("- ветка изменилась")
+    for (const [name, list] of [
+      ["изменены", d.changed],
+      ["добавлены", d.added],
+      ["удалены", d.removed],
+      ["staged", d.stagedChanged],
+      ["переиндексированы", d.restaged],
+      ["приблизительно", d.approxChanged],
+      ["неизвестно", d.unknown],
+    ]) {
+      if (list.length) lines.push(`- ${name}: ${list.map(displayPath).join(", ")}`)
+    }
+    if (!d.hasChanges && !d.truncated) lines.push("- изменений после точки нет")
+    if (d.truncated) lines.push("- список файлов обрезан")
+    lines.push("ОТМЕНА")
+    let cancelLines
+    try {
+      cancelLines = cancelText(task, cancelPlan(root, task, []), false).split("\n")
+    } catch {
+      cancelLines = ["ОТМЕНА №" + task + " — недоступна (задача закрыта)"]
+    }
+    lines.push(...cancelLines.map((x) => "  " + x))
+  }
+
+  const top = parseLog(readText(rel(root, "workflow/LOG.md")))[0]
+  if (top) {
+    lines.push("", `ПОСЛЕДНЯЯ ЗАПИСЬ LOG (${top.date}${top.time ? " " + top.time : ""}): ${clip(top.title, 200)}`)
+    if (top.leftover) lines.push(`  Осталось: ${clip(top.leftover, 600)}`)
+  }
+  lines.push("", "ДЕЙСТВИЯ: recover " + task + " --continue (продолжить) | --leave (отложить) | --cancel (отменить) [--apply]")
+  lines.push("Просмотр не продолжает работу и не запускает тесты; решение принимает пользователь.")
+  return lines.join("\n")
+}
+
+function cmdRecover(root, rest, opts = {}) {
+  const args = [...rest]
+  if (!args.length || !/^\d+$/.test(args[0])) throw new ProtocolError("укажите номер задачи: protocol recover 7 --details")
+  const task = Number(args.shift())
+  let action = null
+  let apply = false
+  const confirm = []
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]
+    if (a === "--details" || a === "--continue" || a === "--leave" || a === "--cancel" || a === "--complete-early") {
+      const next = a.slice(2)
+      if (action && action !== next) throw new ProtocolError("укажите только одно действие recover")
+      action = next
+    } else if (a === "--apply") {
+      apply = true
+    } else if (a === "--confirm-untracked") {
+      const v = args[++i]
+      if (!v) throw new ProtocolError("--confirm-untracked требует точный путь")
+      confirm.push(v)
+    } else {
+      throw new ProtocolError(`неизвестный флаг recover: ${a}`)
+    }
+  }
+  action = action || "details"
+  if (action !== "cancel" && (apply || confirm.length)) {
+    throw new ProtocolError("--apply и --confirm-untracked только с --cancel")
+  }
+
+  const checkOpen = () => {
+    const row = parseTasks(readText(rel(root, "workflow/TASKS.md"))).find((t) => t.num === task)
+    if (!row) throw new ProtocolError(`задачи №${task} нет в workflow/TASKS.md`)
+    if (isClosedTask(row.statusWord)) throw new ProtocolError(`задача №${task} уже закрыта`)
+    return row
+  }
+
+  if (action === "details") {
+    return { code: 0, text: recoveryDetails(root, task) }
+  }
+
+  if (action === "continue") {
+    return withLock(root, () => {
+      checkOpen()
+      const rec = readRecovery(root, task)
+      if (rec && rec.invalid) throw new ProtocolError(`решение по задаче №${task} повреждено: ${rec.error}`, 2)
+      const active = listClaims(root).some((c) => c.task === task && c.active)
+      if (active) {
+        throw new ProtocolError(`задача №${task}: уже есть активный захват — новое разрешение не нужно; сначала освободите его`, 2)
+      }
+      const cp = latestCheckpoint(root, task)
+      const claimed = claimLocked(root, task, { force: false, as: opts.as, session: opts.session, recoveryAuthorized: true })
+      if (claimed.code !== 0) return claimed
+      writeRecovery(root, task, {
+        action: "continue",
+        status: "consumed",
+        checkpointId: cp ? cp.id : null,
+        note: "явное разрешение пользователя; потреблено созданием захвата",
+      })
+      return {
+        code: 0,
+        text: [
+          `Задача №${task}: разрешение пользователя получено и ПОТРЕБЛЕНО (запись consumed, активного разрешения на диске нет).`,
+          claimed.text,
+          "Работа этой командой не запускается.",
+        ].join("\n"),
+      }
+    })
+  }
+
+  if (action === "leave") {
+    return withLock(root, () => {
+      checkOpen()
+      const rec = readRecovery(root, task)
+      if (rec && rec.invalid) throw new ProtocolError(`решение по задаче №${task} повреждено: ${rec.error}`, 2)
+      const cp = latestCheckpoint(root, task)
+      writeRecovery(root, task, {
+        action: "leave",
+        status: "active",
+        checkpointId: cp ? cp.id : null,
+        note: "отложено пользователем; без TTL",
+      })
+      return {
+        code: 0,
+        text: [
+          `Задача №${task}: ОТЛОЖЕНА. Решение хранится в workflow/recovery/${task}.json без TTL.`,
+          "TASKS/state/checkpoint не изменены; claim и finish заблокированы до нового решения.",
+          "Снять решение: recover " + task + " --continue (явное разрешение) или --cancel --apply.",
+        ].join("\n"),
+      }
+    })
+  }
+
+  if (action === "complete-early") return completeEarly(root, task)
+
+  const plan = cancelPlan(root, task, confirm)
+  if (!apply) return { code: 0, text: cancelText(task, plan, false) }
+  return applyCancel(root, task, plan, { confirm })
+}
+
+/* ------------------------------------------------- completed_early (решение 5) */
+
+/** Дописать запись ВВЕРХУ LOG, не переписывая историю. */
+function prependLogEntry(root, title, lines) {
+  const p = rel(root, "workflow/LOG.md")
+  const md = readText(p)
+  const d = new Date(nowIso())
+  const stamp = `${fmtDay(d)} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+  const entry = [`## [${stamp}] — ${title}`, ...lines.map((x) => `- ${x}`), ""].join("\n") + "\n"
+  const header = md.match(/^#[^\r\n]*\r?\n\r?\n/)
+  writeText(p, header ? header[0] + entry + md.slice(header[0].length) : entry + md)
+}
+
+/**
+ * «Завершить как есть»: отдельный закрытый статус без отметки о выполнении.
+ * Повтор на уже завершённой досрочно задаче — успех без записей (идемпотентно).
+ */
+export function completeEarly(root, n) {
+  if (!Number.isInteger(n)) throw new ProtocolError("укажите номер задачи: protocol recover 7 --complete-early")
+  return withLock(root, () => {
+    const md = readText(rel(root, "workflow/TASKS.md"))
+    const task = parseTasks(md).find((t) => t.num === n)
+    if (!task) throw new ProtocolError(`задачи №${n} нет в workflow/TASKS.md`)
+    if (task.statusWord === TASK_STATUS_EARLY) {
+      return { code: 0, text: `Задача №${n} уже завершена досрочно (${TASK_STATUS_EARLY}); TASKS/LOG/state не изменены.` }
+    }
+    if (task.statusWord === "ГОТОВА") throw new ProtocolError(`задача №${n} уже закрыта через finish`)
+
+    const cp = latestCheckpoint(root, n)
+    const done = cp && cp.done ? cp.done : ""
+    const left = cp && cp.left ? cp.left : ""
+    const next = cp && cp.next ? cp.next : ""
+
+    saveTasks(root, md, task, `${TASK_STATUS_EARLY} (completed_early, ${today()})`)
+
+    const claimPath = rel(root, `workflow/claims/${n}.json`)
+    if (existsSync(claimPath)) unlinkSync(claimPath)
+
+    const state = loadState(root)
+    let stepInfo = null
+    for (const [key, plan] of Object.entries(state.plans || {})) {
+      const step = (plan.steps || []).find((s) => s.task === n)
+      if (!step) continue
+      if (!isStepClosed(step)) step.status = "completed_early"
+      const openSteps = (plan.steps || []).filter((s) => !isStepClosed(s))
+      if (!openSteps.length && plan.status !== "closed") {
+        plan.status = "closed"
+        plan.closed = today()
+      }
+      stepInfo = { key, plan, openSteps }
+      break
+    }
+    if (stepInfo) {
+      if (stepInfo.openSteps.length) {
+        const s = stepInfo.openSteps[0]
+        state.next = {
+          kind: "step",
+          task: s.task,
+          plan: stepInfo.key,
+          text: `Шаг ${s.id} плана «${stepInfo.plan.title}»: ${s.title}`,
+          why: "следующий незакрытый шаг после досрочного завершения задачи",
+        }
+      } else {
+        state.next = {
+          kind: "decision",
+          task: null,
+          text: `План «${stepInfo.plan.title}» закрыт ${today()}. Выбрать следующий этап по project/roadmap.md`,
+          why: "в плане не осталось незакрытых шагов",
+        }
+        if (state.stage && state.stage.plan === stepInfo.key) {
+          state.stage.status = "closed"
+          if (!state.stage.closed) state.stage.closed = today()
+        }
+      }
+    } else if (state.next && state.next.task === n) {
+      state.next = {
+        kind: "decision",
+        task: null,
+        text: "Задача завершена досрочно. Определить следующий шаг: workflow/STATUS.md, project/roadmap.md",
+        why: `задача №${n} завершена досрочно`,
+      }
+    }
+    saveState(root, state)
+
+    writeRecovery(root, n, {
+      action: "completed_early",
+      status: "applied",
+      checkpointId: cp ? cp.id : null,
+      note: "завершена досрочно по решению пользователя",
+      completedEarly: { done, left, next, point: cp ? cp.file : null, decidedAt: nowIso() },
+    })
+
+    prependLogEntry(root, `Задача №${n} — завершена досрочно (completed_early)`, [
+      `Решение пользователя: «Завершить как есть». Статус: ${TASK_STATUS_EARLY} (completed_early), не ГОТОВА.`,
+      `Контрольная точка: ${cp ? cp.id + " (" + cp.file + ")" : "нет"}.`,
+      "Сохранено дословно из точки БЕЗ новых отметок о выполнении: " +
+        `done: ${done || "—"}; left: ${left || "—"}; next: ${next || "—"}.`,
+      `Решение записано в workflow/recovery/${n}.json; агент НЕ запускался и дополнительную работу не выполнял.`,
+    ])
+
+    return {
+      code: 0,
+      text: [
+        `Задача №${n}: ${TASK_STATUS_EARLY} (completed_early) — закрыта по решению пользователя.`,
+        "TASKS не помечена как ГОТОВА; шаг плана — completed_early, а не done.",
+        `Невыполненные пункты сохранены в workflow/recovery/${n}.json и в верхней записи workflow/LOG.md без фиктивного выполнения.`,
+        "Агент не запускался; задача исключена из незавершённых.",
+      ].join("\n"),
+    }
+  })
+}
+
 /* ---------------------------------------------------------------- рендер */
 
 function stageLine(state) {
@@ -1187,14 +1776,21 @@ function nextBlock(state, tasks) {
 function cmdNext(root) {
   const state = loadState(root)
   const tasks = parseTasks(readText(rel(root, "workflow/TASKS.md")))
-  const open = tasks.filter((t) => t.statusWord !== "ГОТОВА")
+  const open = tasks.filter((t) => !isClosedTask(t.statusWord))
   const lines = [
     `СОСТОЯНИЕ — workflow/state.json (обновлено ${fmtClock(state.updated)}, ${fmtDay(state.updated)})`,
     stageLine(state),
   ]
   const st = stagesLine(state)
   if (st) lines.push(st)
-  lines.push("", ...nextBlock(state, tasks), "")
+  const need = detectRecovery(root).filter((r) => r.state === "needs_decision")
+  if (need.length) {
+    lines.push("", "ТРЕБУЕТСЯ РЕШЕНИЕ (работа НЕ продолжается автоматически)")
+    for (const r of need) lines.push(`- №${r.task}: recover ${r.task} --details`)
+    lines.push("Пользователь решает; следующий шаг не выполняется до решения.")
+  } else {
+    lines.push("", ...nextBlock(state, tasks), "")
+  }
   if (open.length) {
     lines.push(`Незакрытые задачи (${open.length}):`)
     for (const t of open) lines.push(`- №${t.num} · ${t.statusWord} — ${clip(t.title, 110)}`)
@@ -1208,7 +1804,7 @@ function cmdNext(root) {
 function cmdOpen(root) {
   const state = loadState(root)
   const tasks = parseTasks(readText(rel(root, "workflow/TASKS.md")))
-  const open = tasks.filter((t) => t.statusWord !== "ГОТОВА")
+  const open = tasks.filter((t) => !isClosedTask(t.statusWord))
   const claims = listClaims(root)
   const sessions = listSessions(root)
   const log = parseLog(readText(rel(root, "workflow/LOG.md")))
@@ -1217,6 +1813,8 @@ function cmdOpen(root) {
   for (const t of open) {
     lines.push(`- №${t.num} · ${t.statusWord} — ${clip(t.title, 150)}`)
   }
+
+  lines.push("", ...recoveryBlock(root))
 
   lines.push("", "ЗАХВАТЫ (workflow/claims, TTL 3 ч без активности)")
   const active = claims.filter((c) => c.active)
@@ -1279,13 +1877,13 @@ function cmdStep(root, arg) {
   }
   const plan = state.plans[key]
   const steps = plan.steps || []
-  const openSteps = steps.filter((s) => s.status !== "done")
+  const openSteps = steps.filter((s) => !isStepClosed(s))
   const lines = [
     `ПЛАН ${key} — этап ${plan.stage || "?"} «${plan.title}»`,
     (plan.status === "closed" ? `Статус: ЗАКРЫТ ${plan.closed || ""}` : "Статус: ОТКРЫТ").trim(),
     "Шаги: " +
       steps
-        .map((s) => `${s.id} ${s.status === "done" ? "ГОТОВ" : "ОТКРЫТ"}`)
+        .map((s) => `${s.id} ${s.status === "done" ? "ГОТОВ" : s.status === "completed_early" ? "ЗАВЕРШЕНА ДОСРОЧНО" : "ОТКРЫТ"}`)
         .join(" · "),
     "",
   ]
@@ -1324,7 +1922,8 @@ function claimLocked(root, n, opts) {
     if (arch) throw new ProtocolError(`задача №${n} в архиве (workflow/TASKS-archive.md) — закрыта, брать нечего`)
     throw new ProtocolError(`задачи №${n} нет в workflow/TASKS.md`)
   }
-  if (task.statusWord === "ГОТОВА") throw new ProtocolError(`задача №${n} уже закрыта`)
+  if (isClosedTask(task.statusWord)) throw new ProtocolError(`задача №${n} уже закрыта`)
+  if (!opts.recoveryAuthorized && hasRecoveryContext(root, n)) assertDecisionForWork(root, n)
 
   const owner = opts.as || process.env.PROTOCOL_OWNER || "agent"
   const tool = process.env.PROTOCOL_TOOL || "cli"
@@ -1402,7 +2001,8 @@ function finishLocked(root, n) {
     throw new ProtocolError(`задачи №${n} нет в workflow/TASKS.md`)
   }
   const was = task.statusWord
-  if (was === "ГОТОВА") throw new ProtocolError(`задача №${n} уже закрыта`)
+  if (isClosedTask(was)) throw new ProtocolError(`задача №${n} уже закрыта`)
+  if (hasRecoveryContext(root, n)) assertDecisionForWork(root, n)
 
   saveTasks(root, md, task, `ГОТОВА (${today()}: закрыто \`protocol finish\`)`)
   const claimPath = rel(root, `workflow/claims/${n}.json`)
@@ -1462,6 +2062,10 @@ function finishLocked(root, n) {
   }
 
   saveState(root, state)
+  const usedDecision = readRecovery(root, n)
+  if (usedDecision && !usedDecision.invalid && usedDecision.action === "continue" && usedDecision.status === "consumed") {
+    writeRecovery(root, n, { ...usedDecision, status: "applied" })
+  }
   lines.push(`workflow/state.json: next → ${state.next.text}`)
   lines.push("НЕ ЗАБУДЬ (протокол): запись в workflow/LOG.md сверху + обновить workflow/STATUS.md.")
   return lines.join("\n")
@@ -1477,7 +2081,7 @@ function pruneLocked(root, opts) {
   const crlf = md.includes("\r\n")
   const lines = md.split(/\r?\n/)
   const tasks = parseTasks(md)
-  const openCount = tasks.filter((t) => t.statusWord !== "ГОТОВА").length
+  const openCount = tasks.filter((t) => !isClosedTask(t.statusWord)).length
   const closed = tasks.filter((t) => t.statusWord === "ГОТОВА")
   const keepCount = Number.isInteger(opts.keep) ? opts.keep : PRUNE_KEEP
   const days = Number.isInteger(opts.days) ? opts.days : PRUNE_DAYS
@@ -1609,11 +2213,14 @@ function cmdCheck(root) {
         problems.push(`${key}: шаг ${s.id} ссылается на задачу №${s.task}, которой нет ни в TASKS, ни в архиве`)
         continue
       }
-      if (s.status === "done" && t.statusWord !== "ГОТОВА") {
+      if (s.status === "done" && !isClosedTask(t.statusWord)) {
         problems.push(`${key}: шаг ${s.id} помечен done, но задача №${s.task} — ${t.statusWord}`)
       }
-      if (s.status !== "done" && t.statusWord === "ГОТОВА") {
+      if (!isStepClosed(s) && t.statusWord === "ГОТОВА") {
         problems.push(`${key}: шаг ${s.id} открыт, но задача №${s.task} уже ГОТОВА`)
+      }
+      if (!isStepClosed(s) && t.statusWord === TASK_STATUS_EARLY) {
+        problems.push(`${key}: шаг ${s.id} открыт, но задача №${s.task} завершена досрочно`)
       }
     }
   }
@@ -1621,7 +2228,7 @@ function cmdCheck(root) {
   if (state.next && Number.isInteger(state.next.task)) {
     const t = findTask(state.next.task)
     if (!t) problems.push(`next ссылается на задачу №${state.next.task}, которой нет ни в TASKS, ни в архиве`)
-    else if (t.statusWord === "ГОТОВА") {
+    else if (isClosedTask(t.statusWord)) {
       const where = byNum.has(state.next.task) ? "закрытую задачу" : "задачу из архива"
       problems.push(`next ссылается на уже ${where} №${t.num}`)
     }
@@ -1629,6 +2236,9 @@ function cmdCheck(root) {
 
   const claims = listClaims(root)
   const staleClaims = claims.filter((c) => !c.active)
+  const decisions = listRecovery(root)
+  const badDecisions = decisions.filter((r) => r.invalid)
+  for (const r of badDecisions) problems.push(`workflow/recovery/${r.task}.json: ${r.error}`)
 
   const log = parseLog(logMd)
   const topDate = log[0] ? log[0].date : ""
@@ -1648,7 +2258,7 @@ function cmdCheck(root) {
   }
   problems.push(...dateDrift)
 
-  const open = tasks.filter((t) => t.statusWord !== "ГОТОВА")
+  const open = tasks.filter((t) => !isClosedTask(t.statusWord))
   const fresh = dateDrift.length === 0 ? "fresh" : "stale"
   const lines = [
     "ПРОВЕРКА ПРОТОКОЛА",
@@ -1657,6 +2267,7 @@ function cmdCheck(root) {
     `задачи: ${tasks.length} строк, открытых ${open.length}`,
     `шаги планов: ${stepsDone}/${stepsTotal} закрыто (${Object.keys(state.plans || {}).length} план(ов))`,
     `захваты: активных ${claims.filter((c) => c.active).length}, просроченных ${staleClaims.length}`,
+    `решение recovery: ${decisions.length}, повреждённых ${badDecisions.length}`,
     `свежесть: STATUS ${statusDate || "?"} · LOG ${topDate || "?"} → ${fresh}`,
     "",
   ]
@@ -1693,7 +2304,7 @@ function cmdSessions(root) {
 export function buildContext(root, level = 0) {
   const state = loadState(root)
   const tasks = parseTasks(readText(rel(root, "workflow/TASKS.md")))
-  const open = tasks.filter((t) => t.statusWord !== "ГОТОВА")
+  const open = tasks.filter((t) => !isClosedTask(t.statusWord))
   const log = parseLog(readText(rel(root, "workflow/LOG.md")))
   const claims = listClaims(root).filter((c) => c.active)
   const sessions = listSessions(root)
@@ -1722,6 +2333,11 @@ export function buildContext(root, level = 0) {
     for (const t of open) L.push(`- №${t.num} · ${t.statusWord} — ${clip(t.title, titleMax)}`)
   } else {
     L.push("Незакрытых задач нет.")
+  }
+  const recoveryItems = detectRecovery(root)
+  if (recoveryItems.length) {
+    L.push("")
+    L.push(...recoveryBlock(root, 3))
   }
   L.push("")
   L.push("## Захваты (TTL 3 ч)")
@@ -1776,6 +2392,9 @@ export const HELP = `protocol — единый ответ о состоянии 
   node workflow/tools/protocol.mjs release <N>         освободить задачу
   node workflow/tools/protocol.mjs finish <N>          закрыть: TASKS → ГОТОВА, шаг плана → done, next пересчёт
   node workflow/tools/protocol.mjs checkpoint [N]      список точек / создать точку (--next обязателен)
+  node workflow/tools/protocol.mjs recover <N> --details|--continue|--leave|--cancel|--complete-early
+                                                   действия: продолжить / отложить / отменить / завершить как есть
+                                                   --details — отчёт; --cancel [--apply] — отмена (без авто-продолжения)
   node workflow/tools/protocol.mjs check               сверка state ↔ TASKS ↔ LOG + бюджет файлов
   node workflow/tools/protocol.mjs prune [--dry]       закрытые >14 дн. → workflow/TASKS-archive.md (последние 10 остаются)
   node workflow/tools/protocol.mjs context [--write]   компактный бриф (--write → workflow/CONTEXT.md)
@@ -1787,6 +2406,10 @@ export const HELP = `protocol — единый ответ о состоянии 
        --days N / --keep N (настройки prune).
        checkpoint: --next "…" (обязателен), --done/--checked/--started/--left,
        --problem "…" [--problem-task N] (пара повторяется), --status in_progress|blocked|handoff.
+        recover: --details (read-only), --continue (продолжить), --leave (отложить, без TTL),
+        --cancel (план), --cancel --apply [--confirm-untracked "path"] (точная отмена),
+        --complete-early (завершить как есть: отдельный статус, без отметки о выполнении).
+        Коды: 0 ok, 1 ошибка, 2 требуется решение, 3 отмена отклонена.
 Окружение: PROTOCOL_ROOT, PROTOCOL_OWNER, PROTOCOL_TOOL, PROTOCOL_SESSION,
        GIT_EXE (путь к git), CHECKPOINT_ALLOW_UNSAFE_RENAME=1 (только осознанно).
 Бюджеты (check): строка задачи ≤500, TASKS ≤12k, STATUS ≤10k, запись LOG ≤2500, CONTEXT ≤4k.`
@@ -1848,6 +2471,8 @@ export function main(argv = process.argv.slice(2)) {
         return { code: 0, text: cmdContext(root, write) }
       case "checkpoint":
         return cmdCheckpoint(root, rest, { as, session })
+      case "recover":
+        return cmdRecover(root, rest, { as, session })
       case "sessions":
         return { code: 0, text: cmdSessions(root) }
       case "help":

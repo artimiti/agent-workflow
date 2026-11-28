@@ -21,9 +21,10 @@ workflow/                     рабочие файлы протокола
   LOG.md                      журнал работ (дописывается сверху)
   CONTEXT.md                  краткий бриф для нового чата (генерируется)
   state.json                  машиночитаемое состояние: этап, шаги планов, «что дальше»
+  recovery/                   локальные решения пользователя (создаются командой recover)
   tools/protocol.mjs          CLI протокола
   tools/protocol.test.mjs     тесты движка (node --test)
-.opencode/plugins/protocol/   плагин OpenCode: контекст чата + напоминания + гвард
+.opencode/plugins/protocol/   плагин: контекст, напоминания, гвард, banner незавершённой задачи
 ```
 
 ## Как работать
@@ -38,10 +39,17 @@ node workflow/tools/protocol.mjs open      # что не доделано
 node workflow/tools/protocol.mjs claim 1   # взять задачу
 node workflow/tools/protocol.mjs finish 1  # закрыть задачу
 node workflow/tools/protocol.mjs check     # сверка файлов протокола
-node --test                # тесты движка (25 проверок)
+node workflow/tools/protocol.mjs recover 1 --details          # подробности незавершённой задачи
+node workflow/tools/protocol.mjs recover 1 --continue         # продолжить (одноразово)
+node workflow/tools/protocol.mjs recover 1 --leave            # отложить (без TTL)
+node workflow/tools/protocol.mjs recover 1 --cancel [--apply] # отменить изменения
+node workflow/tools/protocol.mjs recover 1 --complete-early   # завершить как есть
+node --test                # тесты движка (70 проверок)
 ```
 
-4. Закончил работу — запись в `workflow/LOG.md` сверху, обновить `workflow/STATUS.md`, коммит.
+4. Незавершённую задачу не продолжай автоматически: `open`/`next`/`context` и плагин только
+   показывают уведомление; решение принимает пользователь одной из команд `recover` выше.
+5. Закончил работу — запись в `workflow/LOG.md` сверху, обновить `workflow/STATUS.md`, коммит.
 
 `claim`/`release`/`finish`/`prune` работают под блокировкой `workflow/.protocol.lock`
 (каталог, атомарный `mkdir`): два чата, взявших одну задачу одновременно, не перетирают

@@ -17,6 +17,10 @@
  *     permission deny с пояснением. Ослабляется, если последние сообщения
  *     пользователя содержат «разрешаю/подтверждаю/одобряю».
  *
+ *  6. Stage 3: на новом чате — короткий banner о незавершённой задаче из ядра
+ *     protocol.mjs (detectRecovery). Только чтение и текст: плагин НЕ вызывает
+ *     claim/finish/recover и не продолжает работу без решения пользователя.
+ *
  * KILL-SWITCH (один файл):
  *  ВКЛЮЧЕНО:  существует файл workflow/PROTOCOL-ON (содержимое ≠ "off"/"0")
  *  ВЫКЛЮЧЕНО: файла нет, или внутри "off"/"0".
@@ -207,6 +211,35 @@ export function claimsBlock(dir, now = Date.now()) {
   return "===== Захваты задач (workflow/claims, TTL 3 ч без активности) =====\n" + lines.join("\n")
 }
 
+const RECOVERY_LIMIT = 3
+
+/**
+ * Короткий banner по данным ядра protocol.mjs (Stage 3). Только чтение: плагин
+ * не вызывает recover/claim/finish и не продолжает задачу. Нет ядра — тишина,
+ * всё решение остаётся в CLI (degrade to CLI-only).
+ */
+export function recoveryNotice(dir, core, now = Date.now()) {
+  if (!core || typeof core.detectRecovery !== "function") return ""
+  try {
+    const items = core.detectRecovery(dir, now)
+    if (!Array.isArray(items) || !items.length) return ""
+    const lines = []
+    for (const it of items.slice(0, RECOVERY_LIMIT)) {
+      if (it.state === "needs_decision") {
+        lines.push(`ТРЕБУЕТСЯ РЕШЕНИЕ: задача №${it.task} — recover ${it.task} --details`)
+      } else if (it.state === "left") {
+        lines.push(`ЗАДАЧА ОТЛОЖЕНА: №${it.task} — recover ${it.task} --details`)
+      }
+    }
+    if (!lines.length) return ""
+    if (items.length > RECOVERY_LIMIT) lines.push(`… и ещё ${items.length - RECOVERY_LIMIT}: recover <N> --details`)
+    lines.push("Агент НЕ начинает задачу без явного решения пользователя.")
+    return "[protocol] " + lines.join(" ")
+  } catch {
+    return ""
+  }
+}
+
 /** Продление своих захватов: пока сессия пишет — 3 ч отсчитываются заново. */
 export function refreshClaims(dir, tasks, sessionID, now = Date.now()) {
   for (const task of tasks) {
@@ -232,7 +265,8 @@ export const BRIEF_RULES =
   "по «делай»; 4) деструктивные команды на сервере без подтверждения запрещены; 5) ПЕРВЫЙ ответ сессии " +
   "начни строкой «(protocol✔) STATUS прочитан — <дата>, задачи в работе: №…, беру/отвечаю: …»; " +
   "6) состояние проекта (что дальше / что не доделано / шаг плана) — командой " +
-  "`node workflow/tools/protocol.mjs next|open|step|claim|finish|check`, а не по памяти; полные TASKS/LOG читай файлами."
+  "`node workflow/tools/protocol.mjs next|open|step|claim|finish|recover|check`, а не по памяти; полные TASKS/LOG читай файлами. " +
+  "7) незавершённую задачу не продолжай без явного решения пользователя: покажи `recover N --details` и дождись выбора."
 
 /** Полный бриф для первого запроса сессии (фолбэк, если нет workflow/CONTEXT.md и ядра). */
 export function buildBrief({ status, tasks, log, sessions = "", claims = "" }) {
@@ -300,6 +334,7 @@ export default {
     const dir = ctx.location?.directory || process.cwd()
     const seen = new Set() // sessionID, куда уже влит полный бриф
     const greeted = new Set() // sessionID, где уже был чек-ин
+    const notified = new Set() // sessionID, куда уже влит banner recovery (чтобы не дублировать)
     const state = new Map() // sessionID -> { touches, lastTouchAt, lastRemindedAt }
     const regs = []
 
@@ -375,6 +410,12 @@ export default {
               text = buildBrief({ status, tasks, log, sessions: sessionsBlock(dir, event.sessionID), claims: claimsBlock(dir) })
             }
             event.system.push({ type: "text", text })
+            // Stage 3: banner о незавершённой задаче — только текст, никаких действий.
+            const notice = recoveryNotice(dir, core)
+            if (notice) {
+              event.system.push({ type: "text", text: notice })
+              notified.add(event.sessionID)
+            }
             return
           }
           const live = sessionsBlock(dir, event.sessionID)
@@ -428,13 +469,18 @@ export default {
             const m = head.match(/Обновлено[^\n]*/)
             if (m) stamp = m[0].trim()
           } catch {}
+          // Если контекст недоступен, banner всё равно покажется в первом prompt.
+          const notice = notified.has(sessionID) ? "" : recoveryNotice(dir, core)
+          if (notice) notified.add(sessionID)
           event.prompt.text =
             text +
+            (notice ? "\n\n" + notice : "") +
             "\n\n(protocol) ВНИМАНИЕ: первый запрос сессии. НАЧНИ ОТВЕТ с чек-ина — ПЕРВОЙ строкой, до всего остального, строго в формате:\n" +
             "(protocol✔) STATUS прочитан — " +
             stamp +
             "; задачи в работе: №<номер из TASKS> «<название>»; беру/отвечаю: <кратко>.\n" +
-            "ЭТО ОБЯЗАТЕЛЬНО. Только после этой строки — ответ на запрос пользователя." +
+            "ЭТО ОБЯЗАТЕЛЬНО. Только после этой строки — ответ на запрос пользователя.\n" +
+            "Незавершённую задачу НЕ начинай без явного решения пользователя: покажи `recover N --details` и дождись выбора." +
             journalNote
         } else {
           event.prompt.text =

@@ -29,6 +29,9 @@ workflow/tasks/
 # Временные файлы checkpoint (сами точки — в git)
 workflow/checkpoints/**/*.tmp
 
+# Локальные решения recovery (создаются пользователем, не исходник)
+workflow/recovery/
+
 # Секреты и локальные настройки
 .env
 .env.local

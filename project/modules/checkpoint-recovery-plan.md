@@ -1,17 +1,23 @@
-# Checkpoint / Crash Recovery — план реализации (Stage 0)
+# Checkpoint / Crash Recovery — план реализации (редакция 5, MVP Variant A)
 
-> **Статус:** план подготовлен, реализация НЕ начата. Ждёт отдельного «делай» (Stage 1).
-> **Редакция 3:** уточнение Stage 0 от 28.11.2026 — CAS-защита `finish`, честная
-> достоверность снимка (`approx`), fail-closed на ФС без hard links, минимальный P1,
-> точный NUL-парсер Git-путей.
-> **Редакция 2:** хеши содержимого, атомарная публикация, безопасная финализация,
-> детект изменений без событий, жёсткий лимит контекста.
+> **Статус:** Stage 1 реализован и опубликован (`5eaf2c9`). Stage 2, 3, 4 **не
+> реализованы**. Дополнение 4.1 сохранено как история; **актуальный обязательный объём —
+> §20 (MVP Variant A)**.
+> **Редакция 5:** минимальная надёжная реализация. Оставлены обнаружение, отчёт,
+> пользовательские решения, continue/leave, безопасная отмена и запрет автопродолжения.
+> Исключены runID/lease/heartbeat, CAS-финализация как обязательный объём, stop/emergency,
+> отдельный Stage 3 spike и дробление S2.1–S2.8.
+> **Редакция 4.1:** полный recovery-объём (история, не обязателен для MVP).
+> **Редакция 4:** интеграция утверждённого дополнения.
+> **Редакция 3:** CAS-защита `finish`, `approx`, fail-closed ФС, P1, NUL-парсер.
+> **Редакция 2:** хеши, атомарная публикация, безопасная финализация, лимит контекста.
 > **Дата аудита:** 28.11.2026.
 > **Репозиторий:** `D:\Projects\OpenCode\agent-workflow` (agent-workflow, раздатчик шаблона).
-> **Ветка / HEAD на момент аудита:** `main` / `909cb0d6a906b184b393f15961d18de6c7b52c94`,
-> рабочее дерево чистое, remote `origin` = `https://github.com/artimiti/agent-workflow.git`.
-> **Режим Stage 0:** только чтение и этот документ. Код, CLI, плагин, тесты, установщик и
-> существующие документы не изменялись.
+> **Ветка / HEAD:** `main` / `5eaf2c90af2235ebd935bd59bc0e3d5d57be7828`.
+> **Приоритет:** §20 — единственный обязательный объём MVP. §1–§19 сохранены как
+> история/Stage 1 reference; если они описывают механизм, которого нет в §20, он не
+> входит в MVP. Stage 1-код не меняется.
+> **Режим:** только план; код, CLI, плагин, тесты, установщик не изменялись.
 
 ---
 
@@ -29,8 +35,8 @@
 2. **Checkpoint не заменяет LOG/STATUS/TASKS и не создаёт «второй журнал»**: у каждого
    документа одна ответственность (раздел 3.3).
 3. **Новых обязательных команд почти нет**: финальная точка пишется тем же `finish`,
-   а восстановление читается тем же `open`. Отдельная команда нужна только для
-   промежуточной точки (раздел 7).
+   восстановление читается тем же `open`; отдельная `recover` нужна только для
+   пользовательского решения, а не для рутинного чтения (разделы 7, 19).
 
 Числа в плане либо измерены (указано чем), либо помечены как оценка с методикой.
 
@@ -53,6 +59,20 @@
 | безопасная идемпотентная финализация `finish` | 7.4 |
 | напоминание по фактическому состоянию файлов, а не по событиям | 8.5 |
 | жёсткий бюджет `contextText` ≤ 4 096 Б с приоритетами | 9.5 |
+
+### История редакций
+
+| Редакция | Дата | Что изменилось |
+|---|---|---|
+| 1 | 28.11.2026 | аудит, базовый план checkpoint |
+| 2 | 28.11.2026 | хеши, атомарная публикация, финализация, лимит контекста |
+| 3 | 28.11.2026 | CAS, `approx`, fail-closed ФС, P1, NUL-парсер |
+| **4** | **28.11.2026** | **утверждённое дополнение: пользовательское решение, recovery-state, session/runID/lease, stop/emergency, finish-gate, безопасная отмена, Stage 3 spike** |
+| **4.1** | **28.11.2026** | **stop только по указанию пользователя, emergency — агент; §19 precedence; threat model/API gate** |
+| **5** | **28.11.2026** | **MVP Variant A: только discovery/report/decision/continue/leave/safe cancel; Stage 2–4; §20 — актуальный объём** |
+
+**Редакция 5** заменяет 4.1 как обязательную спецификацию. Ниже §19 сохранён как история
+4.1; актуальный MVP — §20. Всё, чего нет в §20, не входит в обязательный объём.
 
 ---
 
@@ -136,9 +156,17 @@
   `experimental.ws.receive`, `retry`;
 - `tool.hook`: `execute.before`, `execute.after`;
 - `permission.hook`: `evaluate`;
-- `shell.hook`: `create.before`;
+- `shell.hook`: `create.before`; в 1.18.21 также доступен `shell.env` (sessionID/callID → env);
+- `experimental.session.compacting`, `experimental.compaction.autocontinue` (1.18.21);
 - `ctx.event.subscribe({ types })` — поток событий сервера, включая `session.idle`,
-  `session.status`, `step.*`.
+  `session.status`, `session.compacted`, `session.error`, `step.*`.
+
+> **Фактическая проверка 28.11.2026:** OpenCode 2.4.2, `@opencode-ai/plugin` 1.18.21.
+> В установленных типах есть `shell.env`, `event`, `tool.execute.before/after`,
+> `experimental.session.compacting`, `experimental.compaction.autocontinue`; текущий
+> плагин использует `ctx.session.hook`/`ctx.tool.hook`/`ctx.permission.hook`, которых нет
+> в типах 1.18.21. Совместимость не подтверждена; обязательный Stage 3 spike §19.10.1/
+> §19.10.6. Не считать перечисленные хуки гарантией без spike.
 
 **Чего нет:** хука «прошло N минут» и хука «сессия завершается». Таймера в API нет.
 Отсюда важное следствие для раздела 8: напоминание о checkpoint может появляться только
@@ -247,11 +275,12 @@
 
 ### 3.4. Итоговая таблица нагрузки (требование §10)
 
-| Показатель | Сейчас | После внедрения (ред. 3) |
+| Показатель | Сейчас | После внедрения (ред. 4) |
 |---|---:|---:|
 | Обязательные файлы при старте | 4 файла (`AGENTS`, `STATUS`, `TASKS`, `LOG`) + инъекция `CONTEXT` | 1 файл (`AGENTS`) + инъекция `CONTEXT`; остальное — по требованию |
 | Примерный объём начального контекста | 19,8 КБ (шаблон) / 51,7 КБ (живой) | ≈ 12–13 КБ (после сокращения `AGENTS.md` до ≈ 7,5 КБ) / ≈ 16 КБ (если `AGENTS.md` не трогать); `contextText` ≤ 4 096 Б **enforced**, P1 core гарантирован |
-| Обязательные команды на задачу | 3–4 (`claim`, `next`/`open`, `finish`, иногда `check`) | 3 для короткой задачи; 4–5 для длинной (+1–2 `checkpoint`); финальная точка — внутри `finish`; новых обязательных флагов — один (`--next`) |
+| Обязательные команды на задачу | 3–4 (`claim`, `next`/`open`, `finish`, иногда `check`) | 3 для короткой задачи; 4–5 для длинной (+1–2 `checkpoint`); финальная точка — внутри `finish`; `recover` — только при незавершённой работе, не для каждой задачи |
+| Recovery-действия | нет | `recover --details` → `continue/leave/cancel`; 0 автоматических продолжений |
 | Обязательные действия агента | `claim` → работа → `finish` → LOG/STATUS | то же + 1–2 точки при значимом прогрессе; финальная точка автоматически; восстановление — один `open` |
 | Обязательные промежуточные записи | 0–1 (LOG «ПРОДОЛЖЕНИЕ» при остановке) | 1–2 checkpoint (только при значимом прогрессе); напоминание не заставляет писать файл |
 | Размер одной точки | — | обычная 1,0–1,5 КБ (3–5 файлов); финальная +≈0,35 КБ; ≤ 4 КБ (30 файлов); потолок ≈ 6,3 КБ (50) |
@@ -319,13 +348,16 @@
 5. **Атомарно и под блокировкой.** Временный файл + `fsync` + `link` (публикация без
    перезаписи) — один механизм, см. 11.2.
 6. **Восстановление — только чтение.** `open`/`context` ничего не «чинят», не откатывают,
-   не закрывают задачи.
+   не закрывают задачи. Только `recover` пишет решение/выполняет подтверждённую отмену
+   (§19).
 7. **Нет секретов.** Только смысловые поля с лимитами, пути файлов и **хеши содержимого**
    (не само содержимое; секретоподобные пути — `redacted`); никаких diff, `.env`, токенов.
 8. **Нет daemon.** Ни фонового процесса, ни `setInterval`.
 9. **Изменения определяются по файлам, а не по событиям.** Напоминание опирается на
    фактическое состояние рабочего дерева в момент `prompt`, а не на то, какой инструмент
    вызвал агент.
+10. **Продолжение — только по решению пользователя.** `continue`/`leave`/`cancel`/`details`
+    — отдельный `recover`-процесс; `open`/`context` не являются разрешением (§19).
 
 ### 5.2. Компоненты
 
@@ -336,20 +368,26 @@ workflow/
       20261128T144512123-a3f1c2d4.json   ← точка (append-only, имя = id)
       20261128T151003487-7c02be91.json
   tools/protocol.mjs                 ← publishNew/replaceAtomic, чтение, Git+хеши, проверка
+  recovery/<task>.json               ← локальное решение continue/leave/cancel (не в git)
   CONTEXT.md                         ← генерируется, включает блок «Восстановление»
 ```
+
+`workflow/sessions/<sessionID>.json` содержит session lease (`runID`, heartbeat);
+`workflow/claims/<N>.json` — claim с session/runID. Это runtime, не source.
 
 Точки интеграции:
 
 | точка | что делает |
 |---|---|
-| `protocol checkpoint N …` | создаёт точку (валидация, lock, Git + хеши, атомарная публикация) |
+| `protocol checkpoint N …` | создаёт рабочий checkpoint (валидация, lock, Git + хеши, атомарная публикация); gate по claim/continue |
+| `protocol checkpoint --stop/--emergency` | non-authorizing фиксация состояния |
 | `protocol checkpoint` | список последних точек по открытым задачам |
-| `protocol finish N --done … --next …` | закрывает задачу и пишет финальную точку; при обрыве — дозавершает |
-| `protocol open` | добавляет блок «Последняя контрольная точка» + Git-дрейф (по хешам) |
-| `protocol context` | добавляет компактный блок «Восстановление» в пределах жёсткого бюджета |
-| `protocol check` | валидирует точки, проблемы, дрейф и незавершённую финализацию |
-| плагин | напоминание в `prompt` по фактическому состоянию файлов, исключение `checkpoints/` из контроля журнала, повторный бриф после `compaction` |
+| `protocol finish N --done … --next …` | закрывает авторизованную задачу и пишет final; при обрыве — дозавершает |
+| `protocol recover N …` | details/continue/leave/cancel; решения в `workflow/recovery/` |
+| `protocol open` | блок точки + Git-дрейф + recovery-статус; полный отчёт — recover |
+| `protocol context` | компактный блок «Восстановление» + «требуется решение» в бюджете |
+| `protocol check` | валидирует точки, проблемы, дрейф, recovery-решения, finalization |
+| плагин | recovery-баннер, session/runID через `shell.env`, исключение `checkpoints/`, compaction без auto-continue |
 
 ### 5.3. Что считается «значимым прогрессом»
 
@@ -454,6 +492,11 @@ SHA-256 **сырых байтов** файлов (64 hex, не 16):
   JSON-представлению. У промежуточных точек блока нет. `final` без блока — legacy-точка
   старого движка: читается, но `check` предупреждает, а `finish` не применяет CAS и не
   перезаписывает TASKS/state по ней.
+- `kind`: `working | stop | emergency | final`. `working` требует active claim/continue
+  текущего runID/session; `stop`/`emergency` — `authorization:none` и не дают прав на
+  claim/finish; `final` — только `finish` (§19.6).
+- `authorization`: `{ kind: "claim|continue|none|finalization", session, runID, claimId }`.
+  Нужен для проверки, что final/working точка создана в авторизованном контексте.
 - `problems` — ≤ 10; `task` — ссылка на отдельную задачу TASKS (привязка флага описана в 7.1).
 - `git.files[]` — не более 50 записей. Поля: `p` — путь, `s` — код `XY` из
   `git status --porcelain` (` M` unstaged, `M ` staged, `MM` и staged, и unstaged,
@@ -542,7 +585,8 @@ SHA-256 **сырых байтов** файлов (64 hex, не 16):
 
 ```
 0. исключить служебные пути протокола: workflow/TASKS.md, workflow/state.json,
-   workflow/CONTEXT.md, workflow/checkpoints/** — их состояние читается семантически,
+   workflow/CONTEXT.md, workflow/checkpoints/**, workflow/recovery/**, workflow/claims/**,
+   workflow/sessions/**, workflow/.protocol.lock/** — их состояние читается семантически,
    иначе каждый finish создаёт ложный «дрейф» собственных записей
 1. `git rev-parse --show-toplevel`, `git rev-parse HEAD` (полный),
    `git rev-parse --short HEAD` (для печати), `git rev-parse --abbrev-ref HEAD`;
@@ -630,7 +674,7 @@ TASKS/state), поэтому потеря детекта по ним не тер
 
 ## 7. Команды CLI
 
-### 7.1. Новая команда — одна
+### 7.1. Команды checkpoint и recover
 
 ```
 node workflow/tools/protocol.mjs checkpoint            # список точек по открытым задачам
@@ -643,11 +687,31 @@ node workflow/tools/protocol.mjs checkpoint 52 \
      --problem "timezone=UTC в AccessTest" \
      --problem "старый индекс не удаляется" --problem-task 53 \
      --status in_progress
+
+node workflow/tools/protocol.mjs checkpoint 52 --stop
+node workflow/tools/protocol.mjs checkpoint 52 --emergency
+
+node workflow/tools/protocol.mjs recover 52 --details
+node workflow/tools/protocol.mjs recover 52 --continue   # plugin env + lease
+node workflow/tools/protocol.mjs recover 52 --leave
+node workflow/tools/protocol.mjs recover 52 --cancel
+node workflow/tools/protocol.mjs recover 52 --cancel --apply \
+     [--confirm-untracked "src/new.tmp"]
 ```
 
-- `--next` обязателен; остальное — по желанию.
+- `--next` обязателен для рабочего checkpoint; остальное — по желанию.
 - `--status` = `in_progress | blocked | handoff` (по умолчанию `in_progress`).
   `final` через эту команду запрещён — только через `finish`.
+- **Рабочий checkpoint** разрешён только при активном claim/continue текущего
+  runID/session и отсутствии `leave`/`held`; иначе — §19.5–19.6.
+- `checkpoint --stop` — штатная остановка **только по явному указанию пользователя**;
+  `authorization:none`, не разрешает claim/finish/auto.
+- `checkpoint --emergency` — агент может инициировать сам при обнаруженной аварии/ошибке;
+  best-effort, `authorization:none`; не гарантирует фиксацию при убийстве процесса,
+  не разрешает claim/finish, не заменяет решение пользователя.
+- `recover` — пользовательское решение; `--details` read-only; `--continue` требует
+  plugin env + live lease; `--leave` persistent; `--cancel` двухфазный. Полная
+  спецификация — §19.
 - **Привязка `--problem-task`:** флаг относится к **последнему объявленному `--problem`**
   (порядок в командной строке). Пример выше: «timezone=UTC» — без задачи,
   «старый индекс» — задача №53. `--problem-task` без предшествующего `--problem` — ошибка.
@@ -657,7 +721,8 @@ node workflow/tools/protocol.mjs checkpoint 52 \
 - `--from <file.json>` **исключён из v1**: смысловые поля ограничены 600 символами и
   помещаются в одну строку; длинные детали — в LOG. Второй входной путь добавил бы
   жизненный цикл временного файла, риск секретов и лишнюю ветку валидации без выгоды.
-- Коды возврата: `0` — записано/пусто; `1` — ошибка валидации; `2` — занято (как `claim`).
+- Коды возврата: `0` — записано/пусто; `1` — ошибка валидации; `2` — требуется
+  решение/конфликт; `3` — cancel refused (штатно); `2` для занятости claim сохраняется.
 - Вывод: путь к файлу, id, собранный Git-блок (файлы + хеши), напоминание
   «LOG/STATUS — в конце задачи».
 
@@ -665,14 +730,16 @@ node workflow/tools/protocol.mjs checkpoint 52 \
 
 | команда | изменение |
 |---|---|
-| `finish N` | принимает `--done`, `--next`, `--left`, `--problem`; публикует final-точку с CAS-хешами, затем TASKS, затем state (7.4). Без флагов работает как раньше. Повторный вызов идемпотентен: применяет шаг только при совпадении `before`, пропускает `after`, на прочем — конфликт. |
-| `open` | + блок «Последняя контрольная точка» и «С тех пор» (Git-дрейф) |
-| `context` | + компактный блок «Восстановление» (только если есть точка у открытой задачи) |
-| `check` | + валидация точек, проблем и дрейфа |
-| `help` | + описание `checkpoint` |
+| `finish N` | принимает `--done`, `--next`, `--left`, `--problem`; требует действующий claim текущего runID/session (после решения пользователя) или idempotent finalization; `leave`/`held` не даёт finish; публикует final-точку с CAS-хешами, затем TASKS, затем state (7.4, §19.9.3). |
+| `open` | + блок «Последняя контрольная точка», дрейф, recovery-status; полный отчёт — `recover` (§19.8–19.9) |
+| `context` | + компактный блок «Восстановление»/«требуется решение» в пределах P1-бюджета |
+| `check` | + валидация точек, проблем, дрейфа, recovery-решений, stop/emergency, finalization |
+| `recover` | + пользовательские решения continue/leave/cancel/details (§19) |
+| `help` | + описание `checkpoint`/`recover` |
 
-Почему не отдельная команда `resume`: восстановление — это чтение, а `open` уже читает
-всё нужное. Новая команда заставила бы агента помнить ещё одно имя.
+Почему отдельная `recover`: `open` остаётся read-only и не является разрешением; решение
+пользователя требует отдельного процесса и persistent-состояния. Это не отменяет
+read-only характер восстановления.
 
 Почему не `checkpoint --auto`: движок не знает, что именно сделано; придумывать смысл
 он не должен (требование §5 задания).
@@ -690,6 +757,7 @@ node workflow/tools/protocol.mjs checkpoint 52 \
   Проблемы:  2 (одна привязана к №53)
   Git:       main @ 909cb0d, грязных файлов 3 (служебные не считаются)
   С тех пор: HEAD не менялся; +1 новый, ~2 изменённых, −0 удалённых
+  Решение:   ТРЕБУЕТСЯ — `recover 52 --details`
 ```
 
 Без точек:
@@ -706,11 +774,17 @@ node workflow/tools/protocol.mjs checkpoint 52 \
 Поэтому используется не «всё или ничего», а **упорядоченная идемпотентная последовательность**,
 которую можно безопасно повторить той же командой.
 
+**Пользовательская авторизация.** Обычный `finish` разрешён только при действующем claim
+текущего runID/session, полученном после решения пользователя. Старый claim после
+прерывания не годится. Повторная/незавершённая финализация уже авторизованной задачи
+разрешена по CAS и `authorization` final-точки без нового `continue`. Полная модель —
+§19.5, §19.9.3.
+
 **Порядок (под `withLock`):**
 
 | шаг | операция | механизм | почему здесь |
 |---|---|---|---|
-| 1 | прочитать TASKS/state; проверить, что N открыта и `state.next.task = N`; сформировать **целевые байты** TASKS/state в памяти; вычислить full SHA-256 `before` и `after` для обоих файлов | чтение + расчёт в памяти | валидация и хеши до любой записи |
+| 1 | прочитать TASKS/state; проверить, что N открыта, claim текущего runID/session действует (или finalization retry), `state.next.task = N`; сформировать **целевые байты** TASKS/state в памяти; вычислить full SHA-256 `before` и `after` | чтение + расчёт в памяти | валидация и хеши до любой записи |
 | 2 | опубликовать финальную точку (`status: "final"`) с блоком `finish` (`tasksBefore/After`, `stateBefore/After`) | `publishNew`: temp + fsync + link | единственный носитель смысла; должен появиться первым |
 | 3 | заменить `TASKS.md` целевыми байтами | `replaceAtomic(path, bytes, expectedHash = tasksBefore)` | TASKS — реестр; после точки фиксирует закрытие |
 | 4 | заменить `state.json` целевыми байтами | `replaceAtomic(path, bytes, expectedHash = stateBefore)` | state — указатель; выводится из TASKS |
@@ -825,14 +899,20 @@ node workflow/tools/protocol.mjs checkpoint 52 \
 
 ### 8.1. Что делает плагин (и чего не делает)
 
+> **Важно:** таблица ниже описывает целевую/legacy-логику. Фактическая совместимость
+> `shell.env`/`event`/legacy hooks не подтверждена; обязательный Stage 3 spike и точная
+> API-модель — §19.10. До spike интеграция не считается подтверждённой.
+
 | функция | реализация | почему так |
 |---|---|---|
 | Показать точку в брифе | `contextText()` уже включает блок; плагин ничего не добавляет | один источник, нет дубля |
+| Recovery-баннер | `context`/`prompt` добавляет «ТРЕБУЕТСЯ РЕШЕНИЕ» и список; не запускает | §19.8–19.10 |
+| Передать sessionID/runID | `shell.env` → `PROTOCOL_SESSION`/`PROTOCOL_RUN_ID` + lease | §19.5, §19.10; не считать env доказательством |
 | Напомнить про точку | в `session.hook("prompt")`: собрать текущий файловый снимок и сравнить с последней точкой (8.5); если есть реальные изменения и прошло ≥ 15 мин — одна строка | таймера в API нет; сообщение пользователя — единственная надёжная точка контакта |
 | Не напоминать без прогресса | сравнение хешей/статусов/HEAD, а не флаг `mutationsSinceCheckpoint`; нет различий или только `unknown` — молчание | «15 минут — не таймер файла» |
 | Увидеть правки через `execute`, IDE, внешний процесс | снимок строится по файлам на диске (`git status` + хеши), а не по имени инструмента | имена инструментов неполны (B2, B8) |
 | Не считать точку правкой проекта | `PROTOCOL_FILES` + исключение `workflow/checkpoints/` | иначе ложное «LOG не обновлён» (дефект B3) |
-| Вернуть бриф после сжатия | `session.hook("compaction")` → добавить краткий бриф в `event.result.summary` | после compaction контекст теряется (R7) |
+| Вернуть бриф после сжатия | `experimental.session.compacting` + `experimental.compaction.autocontinue=false` при recovery | после compaction контекст теряется (R7); API — §19.10 |
 | Перед рискованной операцией | `tool.hook("execute.before")`: если команда из «рискованного» списка и точки нет > 30 мин — пометка; в v1 **без блокировки** | хук не умеет вставлять текст в запрос; блокировка через `permission` — opt-in |
 | Kill-switch | существующий `workflow/PROTOCOL-ON` | без изменений |
 
@@ -930,11 +1010,14 @@ onPrompt():
       `finish.tasksBefore/After`, `stateBefore/After` и определяет статус:
       `none | tasks_pending | state_pending | done | conflict_tasks | conflict_state |
       order_conflict | legacy_final` (7.4);
-   g. печатает «С тех пор: …», список проблем, предупреждение о приблизительных файлах
-      и статус финализации.
-3. Агент отвечает пользователю кратким планом продолжения:
-   «сделано / проверено / не завершено / следующий шаг».
-4. Только после «делай» — продолжает; ничего не откатывает и не закрывает.
+   g. определяет recovery-state (`checkpoint/interrupted/finalization/left/authorized`)
+      и необходимость решения пользователя (§19.8); полный отчёт — только `recover`;
+   h. печатает «С тех пор: …», список проблем, `approx`-предупреждение, статус
+      финализации и recovery-баннер.
+3. Если задача требует решения, `open` только показывает список/краткий статус; агент
+   предлагает `recover N --details`. Автоматического продолжения нет.
+4. Агент отвечает пользователю кратким планом продолжения только после решения
+   пользователя; ничего не откатывает и не закрывает.
 ```
 
 ### 9.2. Выбор «последней валидной» точки
@@ -1004,6 +1087,11 @@ line-based парсера нет. `open` и `check` при наличии `appro
 | несколько final-точек | используется последняя; `check` предупреждает, файлы не удаляются |
 | final без `finish`-блока | legacy: статус `legacy_final`, CAS не применяется, TASKS/state не перезаписываются |
 | `approx`-файл | `open`/`check` предупреждают; при совпадении `z`/`m` — `unknown`, не `changed` |
+| нет `workflow/recovery/` | нормально; решения `none`; `recover` работает |
+| старый плагин/нет `shell.env` | `continue`/recovery claim/finish fail-closed; details/leave работают |
+| runID/lease mismatch | старый claim stale; требуется новое решение |
+| `leave` + чужой claim | `held`; claim/TASKS не меняются |
+| stop/emergency | `authorization:none`; claim/finish не разрешают |
 
 ### 9.5. Бюджет `contextText`: гарантированные ≤ 4 096 Б
 
@@ -1022,6 +1110,10 @@ line-based парсера нет. `open` и `check` при наличии `appro
 | P4 | блокеры | по месту | конфликты claims, ошибки `check`, `blocked`, проблемы без задачи |
 | P5 | другие открытые задачи | по месту | по одной строке: `№`, заголовок, статус |
 | P6 | второстепенная история | только если осталось ≥ 200 Б | последняя строка LOG / STATUS, без полного текста |
+
+Если задача требует решения, P1 начинается с баннера `ТРЕБУЕТСЯ РЕШЕНИЕ`; `contextText`
+не содержит приглашения продолжить и не является разрешением. Полный отчёт — `recover`
+(§19.9). Для `leave` баннер: `ОТЛОЖЕНО ПОЛЬЗОВАТЕЛЕМ`, не продолжать.
 
 **Алгоритм:**
 
@@ -1141,7 +1233,9 @@ T12, T24, T38 проверяют переполнение, сохранност�
 |---|---|
 | существующие проекты из skeleton | новые команды опциональны; отсутствие `checkpoints/` — нормальный режим; `state.json` schema не меняется |
 | старые версии `protocol.mjs` | плагин feature-detect; новые поля только добавляются |
-| старый плагин + новый движок | напоминаний нет, бриф и `open` работают |
+| старый плагин + новый движок | напоминаний нет, бриф и `open` работают; recovery continue/claim/finish fail-closed без trusted env/lease |
+| нет `workflow/recovery/` | нормально; details/continue/leave создают по требованию |
+| plugin API | Stage 3 spike §19.10.6; `shell.env`/`event` не подтверждены |
 | PowerShell | CLI не требует PowerShell; установщик не меняет шаги |
 | Node.js | только встроенные модули: `node:fs`, `node:path`, `node:child_process`; новых зависимостей нет |
 | Git | опционален; при отсутствии — деградация |
@@ -1223,6 +1317,12 @@ T12, T24, T38 проверяют переполнение, сохранност�
 файла `finish` атомарными; для этого служит порядок + CAS + идемпотентный повтор (7.4).
 Блокировка снимается в `finally`, в том числе при ошибке.
 
+**Доверие recovery-идентификаторов.** `PROTOCOL_SESSION`/`PROTOCOL_RUN_ID`, session lease,
+claim и `workflow/recovery/` — обычные файлы/переменные без криптографического происхождения.
+Проверки lease/runID/claim защищают от устаревшего состояния, нового запуска и случайных
+несоответствий, но **не** от злонамеренного агента с тем же OS-пользователем. Подробно —
+§19.1.3 и §19.5.11. Это осознанная граница MVP.
+
 ### 11.3. Повреждение и повторное восстановление
 
 - Повреждённая точка не ломает `open`: откат на предыдущую валидную.
@@ -1295,10 +1395,14 @@ T12, T24, T38 проверяют переполнение, сохранност�
 | T38 | P1 при экстремальных полях | title 10 КБ, next 5 КБ, B=200 и 4096 → №/статус сохранены, UTF-8 валиден, ≤ B |
 | T39 | NUL-пути Git | пробелы, табы, переводы строк (где ФС позволяет), кириллица, `R`/`C`/`D`/`??`/`MM`, staged-only |
 
+Stage 2.7/2.8 добавляет сценарии T40–T78 (recovery, continue/leave, runID/lease,
+finish-gate, safe cancel, untracked confirm, Stage 3 spike); полный список — §19.13.
+
 ### 12.2. Регрессия
 
-- все 25 существующих тестов проходят без изменений поведения;
-- `node --test` ≤ 5 с;
+- все 44 Stage 1-теста проходят без изменения поведения;
+- `node --test` с Git-сценариями — ориентир ≤ 20 с (Stage 1 ≈ 12 с; старый критерий ≤ 5 с
+  нереалистичен для реальных Git-процессов);
 - `install.ps1 -Auto -Yes` в пустую папку: `check` чист, тесты pass, `CONTEXT.md` ≤ 4 КБ;
 - `protocol check` на свежем шаблоне: 0 расхождений, `движок: v0.2.0`.
 
@@ -1328,21 +1432,35 @@ T12, T24, T38 проверяют переполнение, сохранност�
 20. При экстремальных title/next P1 core `№N · status` сохраняется и бюджет соблюдён.
 21. Git-пути с пробелами/табами/переводами строк/кириллицей и `R`/`C`/`D`/`??`/`MM`
     разбираются NUL-парсером, а не line-based.
+22. Незавершённая задача обнаруживается отдельно от backlog.
+23. `recover --details` read-only; полный отчёт; `checked` только сохранён.
+24. `continue` без plugin env/lease/session/runID → отказ; с ними — одноразовое,
+    consume через claim; старый runID/session → новое решение.
+25. `leave` persistent, TASKS не меняется, автопродолжения нет; чужой claim → `held`.
+26. Working checkpoint без разрешения запрещён; stop/emergency non-authorizing.
+27. `finish` без текущего claim/авторизованной finalization запрещён; повтор идемпотентен.
+28. Cancel staged → refused; untracked — normalized exact path + per-file confirm +
+    recheck; происхождение не считается доказанным; иначе refuse.
+29. `open`/`next`/`context` не запускают работу и не являются разрешением.
+30. Stage 3 spike §19.10.6 PASS; любой FAIL → интеграция не принята.
+31. `PROTOCOL_SESSION`/`RUN_ID` не считаются доверенными без live lease; env/claim
+    mismatch → fail-closed.
+32. Threat model same-user spoofing вне scope; env/lease/claim без crypto; тихий abort —
+    документированное ограничение.
 
 ---
 
-## 13. Этапы реализации
+## 13. Этапы реализации (MVP Variant A)
 
 | этап | содержание | DoD |
 |---|---|---|
-| **S1. Ядро checkpoint** | `checkpoint` (запись/список), снимок Git + хеши и NUL-парсер (6.6), `publishNew` (temp+fsync+link, fail-closed), lock, схема, лимиты полей; тесты T1, T2, T8, T9, T16–T20, T27, T33–T36, T39 | `node --test` зелёный; точка создаётся и читается; повторная правка грязного файла видна; пути с пробелами/табами разбираются; `.tmp` не публикуется |
-| **S2. Восстановление и финализация** | `open` (+точка, +дрейф, +статусы финализации), `context` (+блок, +минимальный P1), `check` (+валидация, +проблемы, +CAS-конфликты, +approx), `finish` (CAS before/after, порядок 7.4, идемпотентный повтор); тесты T3–T7, T10–T15, T21–T26, T28–T32, T37, T38 | новая сессия восстанавливается по `open`; конфликт TASKS/state не перезаписывается; P1 core сохраняется |
-| **S3. Плагин** | напоминание в `prompt` по снимку файлов (8.5), а не по `mutationsSinceCheckpoint`; исключение `checkpoints/`, бриф после `compaction`, feature-detect; ручная проверка в новом чате | правка через `execute`/IDE даёт напоминание 1 раз; без изменений — молчание; kill-switch работает |
-| **S4. Документы и bootstrap** | сократить `AGENTS.md`, убрать дубли из `TASKS.md`/`README`, добавить правило checkpoint и «остановка → точка», обновить `STATUS.md`-шаблон | начальный контекст ≤ 13 КБ; правила не противоречат друг другу |
-| **S5. Установщик и релиз** | проверка в `install.ps1`, версия 0.2.0, `install/README.md`, `README.md`, прогон на чистой папке | установка с нуля зелёная; старый проект не ломается |
+| **Stage 1. Ядро checkpoint** | ✅ реализовано и опубликовано (`5eaf2c9`); не меняется | 44/44, checkpoint/снимок/парсер |
+| **Stage 2. Discovery, report, decisions** | `open`/`next`/`context` recovery-баннер, `recover` details/continue/leave/cancel, `workflow/recovery/`, gating `claim`/`finish`, безопасная двухфазная отмена, no auto | незавершённая задача показана; решение обязательно; leave persist; unauthorised continue/claim/finish заблокированы; cancel safe/refused |
+| **Stage 3. OpenCode integration** | текущий плагин: banner/consent/status через существующие hooks; без runID/lease/event/compaction spike; feature-detect | баннер в новом чате/prompt; плагин не запускает работу; kill-switch |
+| **Stage 4. Verification, docs, release** | полный test pass, документация, `AGENTS.md`, README/STATUS/TASKS, установка с нуля, версия | тесты зелёные; новый проект работает; старый не ломается; нет auto-continue |
 
-Порядок обязателен: S1 → S2 (иначе нечего показывать) → S3 (зависит от чтения точек) →
-S4 (меняет правила) → S5.
+Порядок: Stage 1 (готово) → Stage 2 → Stage 3 → Stage 4. Отдельного Stage 5 и отдельных
+S2.1–S2.8/spike в MVP нет; детали — §20.
 
 ---
 
@@ -1350,18 +1468,17 @@ S4 (меняет правила) → S5.
 
 | файл | изменение | этап |
 |---|---|---|
-| `skeleton/workflow/tools/protocol.mjs` | `checkpoint`, снимок Git + хеши + NUL-парсер, `publishNew` (fail-closed)/`replaceAtomic` (CAS), `open`/`context`/`check`/`finish`, бюджет контекста, `HELP`, версия 0.2.0 | S1–S2 |
-| `skeleton/workflow/tools/protocol.test.mjs` | +39 тестов, фикстуры с Git, авариями записи, CAS-конфликтами и NUL-путями | S1–S2 |
-| `skeleton/.opencode/plugins/protocol/index.js` | напоминание по снимку, исключение `checkpoints/`, `compaction`, feature-detect | S3 |
-| `skeleton/AGENTS.md` | сокращение, правило checkpoint, новый bootstrap, «остановка → точка» | S4 |
-| `skeleton/workflow/TASKS.md` | шапка: одна строка про checkpoint; убрать дубль правил | S4 |
-| `skeleton/workflow/STATUS.md` | шаблон: убрать «Текущая работа», добавить указатель на `open` | S4 |
-| `skeleton/README.md` | как работать: `open` вместо чтения трёх файлов | S4 |
-| `skeleton/.gitignore` | `workflow/checkpoints/**/*.tmp` (сами точки — в git) | S1 |
-| `install.ps1` | ничего или только текст самопроверки (без новых шагов) | S5 |
-| `install/README.md` | раздел про checkpoint и восстановление | S5 |
-| `README.md` | версия 0.2.0, структура `project/` (если решение — хранить план здесь) | S5 |
-| `project/modules/checkpoint-recovery-plan.md` | этот документ (единственный новый файл Stage 0) | — |
+| `skeleton/workflow/tools/protocol.mjs` | `recover` (details/continue/leave/cancel), `workflow/recovery/`, `open`/`next`/`context` recovery-баннер, gating `claim`/`finish`, safe cancel; **без** runID/lease/CAS/finalization | Stage 2 |
+| `skeleton/workflow/tools/protocol.test.mjs` | Stage 1 (44) + MVP tests: decisions, leave, no-auto, safe cancel, stale claim, context | Stage 2 |
+| `skeleton/.opencode/plugins/protocol/index.js` | recovery-баннер/consent через существующие hooks; без новых API assumptions | Stage 3 |
+| `skeleton/AGENTS.md` | правило «нет автопродолжения без `recover --continue`», checkpoint/report | Stage 4 |
+| `skeleton/workflow/TASKS.md`, `STATUS.md`, `README.md` | краткие указатели на `recover`/`open` | Stage 4 |
+| `skeleton/.gitignore` | `workflow/checkpoints/**/*.tmp` + `workflow/recovery/` (локальные решения) | Stage 2 |
+| `install.ps1` | без новых шагов; проверка self-test | Stage 4 |
+| `install/README.md`, `README.md` | recovery/leave/cancel, версия | Stage 4 |
+| `project/modules/checkpoint-recovery-plan.md` | этот документ (редакция 5; §20 — MVP) | — |
+| `project/modules/checkpoint-recovery-stage2-plan.md` | план Stage 2–4 | — |
+| `project/modules/checkpoint-recovery-plan-addendum-draft.md` | исторический источник 4.1; не меняется | — |
 
 Не меняются: `LICENSE`, `install/agent-prompt.md`, `project/specs/*`, `project/roadmap.md`,
 `workflow/state.json` (схема), `workflow/LOG.md` (формат), `claims`/`sessions` (формат).
@@ -1391,6 +1508,14 @@ S4 (меняет правила) → S5.
 | Обрезка контекста скрывает детали | средняя | P1 core `№N · status` сохраняется; полные данные в `open`/LOG; тесты T11/T12/T38 |
 | Ложное напоминание после checkout/форматтера | средняя | это реальное изменение состояния; одно сообщение, решение за агентом |
 | Коллизия 64-битного хеша | очень низкая | 16 hex; при `h=null` — `z`/`m`; хеш не используется для безопасности |
+| Same-user агент подделывает env/lease/claim | threat model | вне scope MVP; нет crypto; fail-closed только для несогласованности |
+| Тихий abort без события | ограничение API | runID/abort events; иначе residual; per-turn не в MVP |
+| Stage 3 API mismatch | высокая | обязательный spike §19.10.6; FAIL → альтернативный адаптер |
+| Recovery env override | средняя | lease/claim сверка; Stage 3 guard; no crypto |
+| Cancel untracked origin | средняя | exact path + per-file confirm + recheck; ambiguous → refuse |
+| Leave conflict with foreign claim | средняя | `held`, claim не меняется, no auto |
+| Recovery decision file tampering | threat model | вне scope; consistency checks only |
+| finish без claim | средняя | gate current runID/session; idempotent finalization |
 
 **Ограничения, которые план сознательно принимает:**
 
@@ -1403,7 +1528,16 @@ S4 (меняет правила) → S5.
   проверяются приблизительно;
 - нет шифрования точек (это не хранилище секретов);
 - нет синхронизации между машинами (только git push);
-- нет индекса (сканирование каталога дешевле и надёжнее).
+- нет индекса (сканирование каталога дешевле и надёжнее);
+- **threat model MVP:** same-user malicious agent вне scope; env/lease/claim/recovery не
+  имеют криптографического происхождения;
+- **тихий abort** в том же процессе без события может не обнаружиться; per-turn confirmation
+  не вводится;
+- **нет гарантии** фиксации при внезапном убийстве процесса; используется последняя точка;
+- **Stage 3 API** не подтверждён до spike;
+- **cancel** не поддерживает staged; untracked — только exact confirm/recheck и без
+  доказанного происхождения;
+- **recovery decisions** локальны в `workflow/recovery/`; при переносе машины теряются.
 
 ---
 
@@ -1433,6 +1567,14 @@ S4 (меняет правила) → S5.
 | C20 | fail-closed без hard links | перезапись final на FAT/exFAT | 0 | да, но тогда unsafe | безопасность по умолчанию; opt-in для осознанного риска |
 | C21 | P1 core `№N · status` | потеря задачи при переполнении | 0 | да, но тогда P1 может исчезнуть | минимальная единица, которая всегда полезна |
 | C22 | NUL-парсер `status -z`/`ls-files -z` | пути с пробелами/табами/переводами строк | 0 | да, но тогда ошибки разбора | Git уже даёт однозначный формат; line-based парсер небезопасен |
+| C23 | `recover` + `workflow/recovery/` | автоматическое продолжение, потеря решения | +1 команда; локальный файл | да, но тогда не управляем | отдельный процесс решения, не `open` |
+| C24 | `continue` + session/runID/lease | старый claim после перезапуска | 0 (env/lease) | да, но тогда автопродолжение | one-shot consume + runID |
+| C25 | `leave` persistent | задача теряется/автозапуск | 0 | да, но тогда нельзя отложить | не TASKS; отдельное решение |
+| C26 | `checkpoint --stop/--emergency` non-authorizing | фиксация при остановке без обхода | 0 | да, но тогда теряется состояние | `authorization:none`; gates |
+| C27 | finish-gate по claim | finish без решения | 0 | да, но тогда обход | current runID/session; idempotent retry |
+| C28 | safe cancel + staged refusal | чужие/завершённые/staged | 0 | да, но тогда риск | clean baseline/HEAD; explicit apply; untracked exact |
+| C29 | Stage 3 spike | неподтверждённый API | 0 | нет | обязательный PASS/FAIL gate |
+| C30 | threat model/fail-closed | завышенные обещания | 0 | — | same-user вне scope; no crypto |
 
 ---
 
@@ -1455,6 +1597,15 @@ S4 (меняет правила) → S5.
 | Q10 | Поведение на ФС без hard links | fail-closed `CHECKPOINT_FS_NO_HARDLINK`; `CHECKPOINT_ALLOW_UNSAFE_RENAME=1` — только явный opt-in | автоматический `rename` (отвергнут: перезапись final) |
 | Q11 | `approx`-файл с теми же `z`/`m` | `unknown`, напоминание не строится; предупреждение в `open`/`check` | считать `changed` (отвергнуто: ложное утверждение) |
 | Q12 | Внешний процесс пишет TASKS/state во время `finish` | CAS ловит изменения между попытками; TOCTOU-окно документировано | OS-транзакция/мандаторная блокировка (вне scope Node) |
+| Q13 | Где хранить решения recovery | локально `workflow/recovery/`, в `.gitignore`; не state (утверждено 28.11.2026) | state/checkpoint/claims (отвергнуто) |
+| Q14 | TTL `continue` | нет TTL; task+checkpoint+HEAD+session+runID; consume первым claim | 30 минут (отвергнуто) |
+| Q15 | `checkpoint --stop/--emergency` | `--stop` только по явному указанию пользователя; `--emergency` агент может сам; оба non-authorizing | иное (отвергнуто) |
+| Q16 | `finish` без `continue` | разрешён при действующем claim текущего runID/session после решения; idempotent retry | всегда требовать `continue` (отвергнуто) |
+| Q17 | Staged cancel | запрещён в MVP; `--allow-staged` отсутствует | opt-in flag (отвергнуто) |
+| Q18 | Untracked cancel | exact path + per-file `--confirm-untracked` + recheck; ambiguity → refuse | mass/glob/clean (запрещено) |
+| Q19 | Threat model | same-user malicious spoofing вне scope; env/lease/claim без crypto | crypto/OS trust (вне API) |
+| Q20 | Тихий abort | принят как ограничение API; fail-closed при распознанной неопределённости; per-turn не в MVP | per-turn confirmation (не выбрано) |
+| Q21 | Stage 3 spike | обязательный PASS/FAIL gate; FAIL → альтернативный адаптер | считать API подтверждённым (запрещено) |
 
 ---
 
@@ -1462,8 +1613,8 @@ S4 (меняет правила) → S5.
 
 - [x] Прочитаны `AGENTS.md`, `README.md`, `STATUS.md`, `TASKS.md`, `LOG.md`, `state.json`,
       `protocol.mjs`, `protocol.test.mjs`, плагин, `install.ps1`, `install/README.md`.
-- [x] Зафиксированы факты: 25 тестов проходят (`node --test`, 943 мс), версия 0.1.0,
-      lock TTL 10 с, claim 3 ч, sessions 24 ч, CONTEXT_LIMIT 4 096.
+- [x] Зафиксированы факты Stage 1: 44 теста проходят (`node --test`), версия движка 0.2.0,
+      lock TTL 10 с, claim 3 ч, sessions 24 ч, CONTEXT_LIMIT 4 096; Stage 1 commit `5eaf2c9`.
 - [x] Проверены Git-состояние и отсутствие checkpoint-кода.
 - [x] Измерены размеры файлов и контекста (раздел 3.2).
 - [x] Описаны дубли и единственная ответственность документов (3.3).
@@ -1495,7 +1646,1275 @@ S4 (меняет правила) → S5.
 - [x] **Ред. 3:** NUL-парсер `git status -z` и `git ls-files -s -z`, порядок `R`/`C`
       «новый → старый», `--`, `path.relative`, экранирование управляющих символов
       (6.6, 9.3, T39).
+- [x] **Ред. 4:** утверждённое дополнение от 28.11.2026 интегрировано как §19:
+      continue/leave/cancel/details, persistent recovery, disabled auto-continue,
+      session/runID/lease, finish-gate, safe cancel, staged/untracked rules.
+- [x] **Ред. 4:** threat model same-user spoofing вне scope; env/lease/claim без crypto;
+      тихий abort — ограничение API; fail-closed при распознанной неопределённости.
+- [x] **Ред. 4.1:** уточнение stop/emergency, threat model, API gate (история).
+- [x] **Ред. 5:** MVP Variant A: §20 — актуальный объём; Stage 2–4, без runID/lease,
+      CAS-финализации, stop/emergency, spike и S2.1–S2.8.
 
-**Git:** HEAD до работы `909cb0d6a906b184b393f15961d18de6c7b52c94`; после ред. 3 — тот же
-HEAD (менялся только этот неотслеживаемый файл плана). Код, CLI, плагин, тесты, установщик
-и существующая документация не изменялись.
+**Git:** HEAD на момент редакции 5 `5eaf2c90af2235ebd935bd59bc0e3d5d57be7828`; менялся
+только `project/modules/checkpoint-recovery-plan.md` (и план Stage 2 отдельно).
+
+---
+
+## 19. Утверждённое дополнение 4.1 (история, не обязательный MVP)
+
+
+> **Историческая часть.** §19 описывает полный объём редакции 4.1 и сохранён для истории.
+> Он **не является обязательным** для MVP Variant A. Актуальный объём — §20. Если §19
+> требует runID/lease/heartbeat, stop/emergency, CAS/finalization или Stage 3 spike, для
+> MVP это не требуется.
+> **Реализация:** Stage 1 опубликован; Stage 2–4 не реализованы.
+
+---
+
+### 19.1. Назначение дополнения и исходные требования
+
+Дополнение описывает процесс:
+
+```
+обнаружение → подробный отчёт → ожидание решения → подтверждённое действие
+```
+
+Обязательные действия пользователя:
+
+1. **Продолжить** — явно разрешить агенту продолжить указанную задачу.
+2. **Отложить** — сохранить состояние и изменения; задача остаётся незавершённой и
+   показывается при следующих запусках; автопродолжения нет.
+3. **Отменить изменения** — запросить отмену; сначала показывается точный план и список
+   файлов; реальные изменения — только после отдельного подтверждения.
+4. **Подробнее** — подробный отчёт без изменения файлов, состояния задачи и разрешений.
+
+Ключевые принципы:
+
+> Наличие checkpoint, вывод `open`, текст в `contextText` или сообщение плагина
+> **не являются разрешением пользователя**. Разрешение — отдельное действие,
+> зафиксированное движком.
+
+> Новое прерывание не должно приводить к автоматическому продолжению без нового
+> решения пользователя.
+
+#### 19.1.1. Что уже есть в Stage 1
+
+| Механизм | Фактическое состояние |
+|---|---|
+| `checkpoint N --next …` | Создаёт append-only точку с `done/checked/started/left/next/problems` |
+| Git-снимок | `git.files[]`: путь, `s`, `h`, `i`, `z`, `m`, `o`, `approx`; без содержимого/diff |
+| Сравнение | `diffSnapshot`: added/removed/changed/staged/restaged/approxChanged/unknown |
+| `latestCheckpoint`/`validateCheckpoint` | Есть; final/legacy, схема |
+| `open` | Read-only: задачи, захваты, сессии, LOG |
+| `contextText` | Бриф; жёсткий P1-бюджет — Stage 2 |
+| `finish` | Пока старый: TASKS → state, без final-точки/CAS |
+| `check` | Пока не валидирует checkpoint/решения |
+| `claims`/`sessions` | Runtime TTL 3 ч/24 ч; не persistent-решение |
+
+Stage 1 даёт **данные**, но не процесс решения.
+
+#### 19.1.2. Что отсутствует
+
+- persistent-решение «Отложить»;
+- одноразовое разрешение «Продолжить»;
+- отдельная команда `recover`;
+- gating `claim`/`finish`/рабочих checkpoint;
+- безопасная отмена;
+- классификация backlog vs interrupted;
+- учёт нескольких задач без смешивания;
+- проверка решений в `check`;
+- плагинный баннер (Stage 3).
+
+#### 19.1.3. Threat model MVP
+
+Злонамеренный агент с полным shell-доступом от имени **того же OS-пользователя** —
+**вне scope MVP**.
+
+Следствия:
+
+- система **не обеспечивает** защиту от такого нарушителя;
+- env (`PROTOCOL_SESSION`, `PROTOCOL_RUN_ID`), session lease, claim и recovery-файлы
+  **не имеют криптографически подтверждённого происхождения**;
+- проверки согласованности и fail-closed защищают от ошибок, устаревшего состояния,
+  случайных несоответствий и нового запуска, но **не** от злонамеренного изменения
+  файлов тем же OS-пользователем;
+- нельзя заявлять более высокий уровень безопасности, чем это;
+- если нужен уровень выше — требуется отдельный plugin-tool/OS-механизм доверия,
+  которого в текущем API/CLI нет.
+
+---
+
+### 19.2. Пользовательские сценарии
+
+### Ситуация A — обнаружение после прерывания
+
+1. Агент работал над №52, создал checkpoint, сессия/процесс прерваны.
+2. При новом запуске `session.context` вливает бриф; `open`/`contextText` показывают
+   `ТРЕБУЕТСЯ РЕШЕНИЕ`, но **не** дают команду «продолжай».
+3. Пользователь запускает `protocol recover 52` (или `--details`).
+4. Движок собирает отчёт:
+   - задача, TASKS-статус;
+   - что сделано/что осталось и важные решения (`done/started/left/next/problems`);
+   - время/статус/файл последней точки;
+   - изменённые файлы и Git-дрейф через `diffSnapshot`;
+   - статус финализации (`tasks_pending`/`state_pending`/`conflict_*`/`legacy_final`);
+   - активные claims/sessions;
+   - безопасные действия и ограничения cancel;
+   - заявленные проверки (`checked`), но **не** выдуманные результаты тестов.
+5. Файлы не меняются. Пользователь выбирает действие.
+6. Только после явного `--continue`/`--leave`/`--cancel --apply` движок меняет
+   разрешение/файлы; `--details` не меняет ничего.
+
+### Ситуация B — «Отложить»
+
+1. Пользователь: `protocol recover 52 --leave`.
+2. Движок пишет `workflow/recovery/52.json` с `action:"leave"`, `status:"active"`.
+3. **TASKS/STATUS/LOG/checkpoint не меняются**; задача остаётся открытой.
+4. `open`/`next`/`contextText` продолжают показывать задачу как незавершённую, но
+   **не** предлагают продолжение и не запускают его.
+5. Решение читается после перезапуска; задача снова показывается.
+6. `leave` не теряется при новом checkpoint/HEAD; отчёт просто показывает актуальный
+   дрейф.
+7. `leave` не является разрешением; `claim`/`finish`/рабочий checkpoint блокируются.
+8. Если в момент `--leave` есть чужой активный claim/session, решение сохраняется как
+   `status:"held"` (не теряется), claim не меняется, TASKS не меняется; `open` показывает
+   конфликт. Активация — только после отдельного `recover --leave` в безопасный момент.
+
+### Ситуация C — «Продолжить»
+
+1. Пользователь: `protocol recover 52 --continue` (sessionID/runID приходят из
+   plugin env как кандидата, не из аргумента и не как доказательство).
+2. Движок требует session identity; без неё `continue` отклоняется.
+3. Пишется решение `action:"continue"`, `status:"active"` с привязкой:
+   - `task: 52`;
+   - `checkpointId`/`checkpointHash`;
+   - `gitHead`;
+   - `session`;
+   - `owner`.
+4. Разрешение **не запускает работу**. Оно позволяет только `claim 52` в этой сессии.
+5. `claim 52` проверяет решение и **потребляет** его (`consumed`, `claimId`).
+6. После claim агент работает; новые checkpoint в той же сессии допустимы.
+7. Новое прерывание — другой `runID`/сессия — разрешение недействительно; требуется новое
+   решение. Повторный claim после consumed — отказ.
+
+### Ситуация D — «Отменить изменения»
+
+1. Пользователь: `protocol recover 52 --cancel`.
+2. Движок **не меняет файлы**. Он строит план:
+   - какие пути будут восстановлены/удалены;
+   - staged/unstaged/untracked;
+   - какие условия безопасности выполнены/не выполнены;
+   - что не будет тронуто (TASKS/LOG/STATUS/коммиты/чужие задачи).
+3. Если безопасность не доказана — `refused`, ноль изменений, причина.
+4. Если безопасно — пользователь отдельно подтверждает:
+   `protocol recover 52 --cancel --apply`.
+5. Для каждого untracked-файла требуется отдельное подтверждение:
+   повторяемый `--confirm-untracked <path>` (по одному на файл).
+6. Перед удалением каждого untracked — повторная проверка `h/z/m`; изменение после
+   подтверждения → отказ без частичных действий.
+7. Staged-изменения в MVP не отменяются автоматически; `--allow-staged` отсутствует.
+
+### Ситуация E — «Подробнее»
+
+`protocol recover 52 --details`:
+
+- только чтение;
+- не пишет решение;
+- не меняет checkpoint/TASKS/state;
+- показывает состояние, дрейф, проблемы, ограничения cancel;
+- может вызываться многократно.
+
+### Ситуация F — несколько незавершённых задач
+
+1. `open`/`contextText` показывают **список** задач, требующих решения, без смешивания.
+2. Решение — **по одной задаче**: `recover 52`, `recover 53`.
+3. Нет `--all` в v1: массовое решение слишком рискованно.
+4. Решение №52 не меняет №53; cancel проверяет пути других checkpoint и отказывается
+   при пересечении.
+5. Полный отчёт — только `recover N`; `open` — краткий список.
+
+---
+
+### 19.3. Модель состояний незавершённой задачи
+
+#### 19.3.1. Раздельные измерения
+
+Нельзя смешивать TASKS-статус и recovery-состояние.
+
+| Измерение | Значения | Где хранится |
+|---|---|---|
+| Статус задачи | `СВОБОДНА / В РАБОТЕ / ПЕРЕХВАЧЕНА / ГОТОВА` | `TASKS.md` |
+| Потребность в решении | `none / checkpoint / interrupted / finalization` | вычисляется |
+| Решение пользователя | `none / leave / continue` | `workflow/recovery/<task>.json` |
+| Разрешение на выполнение | `none / active / consumed / invalid` | recovery-файл |
+| Отмена | `none / planned / refused / applied` | recovery-файл |
+| Финализация | `none / pending / conflict / done / legacy_final` | final-точка + hashes |
+
+`leave` **не меняет** TASKS-статус. Задача может быть `В РАБОТЕ` + `leave` — это нормально.
+
+#### 19.3.2. Recovery-состояния
+
+| Состояние | Условие | Требует решения |
+|---|---|---|
+| `backlog` | TASKS `СВОБОДНА`, checkpoint нет | нет |
+| `checkpoint` | есть рабочий checkpoint | да |
+| `interrupted` | checkpoint есть, активной сессии/claim нет | да |
+| `finalization_pending` | final-точка + TASKS/state не done | да |
+| `finalization_conflict` | hashes не before/after | да |
+| `left` | активное решение `leave` | показывать, не продолжать |
+| `authorized` | `continue` active и валидно | до claim |
+| `claimed_working` | задача `В РАБОТЕ`, claim текущей сессии | нормальная работа |
+| `cancelling` | показан план cancel | ждать apply/отмены |
+| `cancelled` | cancel применён | задача открыта |
+| `finished` | `ГОТОВА` + final done | нет |
+
+Приоритеты: conflict/pending → cancelling → left → authorized → interrupted → backlog.
+
+#### 19.3.3. Почему отдельно
+
+- TASKS — человекочитаемый реестр; recovery — машинное решение.
+- `leave` не должен притворяться `СВОБОДНА`/`ГОТОВА`.
+- `continue` — не статус задачи, а разрешение.
+- `finalization` имеет свои hashes.
+
+---
+
+### 19.4. Механизм хранения решений
+
+#### 19.4.1. Файл
+
+```
+workflow/recovery/<task>.json
+```
+
+- локальный runtime; каталог в `.gitignore`;
+- не `state.json`, не TASKS, не checkpoint;
+- отдельно от CAS-финализации;
+- атомарная запись под lock;
+- без секретов/содержимого.
+
+#### 19.4.2. Схема
+
+```json
+{
+  "schema": 1,
+  "task": 52,
+  "action": "continue",
+  "status": "active",
+  "decidedAt": "2026-11-28T16:30:00+03:00",
+  "decidedBy": "user",
+  "session": "ses_…",
+  "runID": "run_…",
+  "owner": "agent",
+  "checkpointId": "20261128T144512123-a3f1c2d4",
+  "checkpointHash": "<sha256 точки>",
+  "gitHead": "<полный HEAD>",
+  "consumedAt": null,
+  "claimId": null,
+  "cancel": null,
+  "note": ""
+}
+```
+
+`cancel`:
+
+```json
+"cancel": {
+  "phase": "planned|applied|refused",
+  "paths": ["src/a.ts"],
+  "untracked": ["src/new.tmp"],
+  "untrackedConfirmed": ["src/new.tmp"],
+  "staged": ["src/b.ts"],
+  "refusedReason": null,
+  "appliedAt": null
+}
+```
+
+#### 19.4.3. Правила
+
+- `leave`: `status:"active"`, без TTL; не потребляется. При чужом активном claim —
+  `status:"held"`, конфликт, claim/TASKS не меняются.
+- `continue`: `status:"active"` → `consumed` при успешном claim; без TTL, привязан к
+  session/runID/checkpoint/HEAD.
+- claim/decision старого runID → `stale`; новое решение.
+- `cancel`: `planned` → `applied`/`refused`.
+- `details`: файл не создаётся.
+- При закрытии задачи запись можно оставить как аудит; `prune`/S5 решит.
+- Решение не меняет TASKS-статус.
+
+#### 19.4.4. Альтернативы
+
+| Вариант | Оценка |
+|---|---|
+| `state.json.recovery` | ломает CAS/state-хеши; смешивает ответственность |
+| checkpoint-поле `decision` | append-only; `leave` плодит точки |
+| `claims` | TTL, не persistent |
+| **`workflow/recovery/<task>.json`** | выбран: отдельно, атомарно, persistent |
+
+---
+
+### 19.5. Разрешение на продолжение и claim lifecycle
+
+#### 19.5.1. Привязка
+
+`continue` действителен только для:
+
+- задачи `task`;
+- `checkpointId` + `checkpointHash`;
+- `gitHead`;
+- `sessionID` из контекста плагина OpenCode (не «доверенное» криптографически —
+  см. §19.1.3 и §19.5.11);
+- `runID` процесса плагина;
+- `owner` (если известен).
+
+`sessionID`/`runID` не принимаются как произвольный аргумент `recover --continue`.
+Их передаёт плагин, но движок проверяет их согласованность с lease/claim; env сам по
+себе не является доказательством.
+
+#### 19.5.2. Потребление
+
+1. Плагин передаёт `PROTOCOL_SESSION`/`PROTOCOL_RUN_ID` как кандидатов; движок
+   сверяет их с session lease.
+2. `recover N --continue` без env/lease → отказ.
+3. Решение пишется `status:"active"`.
+4. `claim N` проверяет task/checkpoint/HEAD/session/runID/owner.
+5. При успехе `claim` пишет в claim `session`/`runID`/`claimId`, а решение —
+   `status:"consumed"`.
+6. После claim работа в этой сессии/runID разрешена; новые checkpoint в ходе работы
+   не инвалидируют claim.
+7. Повторный claim после consumed — отказ.
+8. Новое прерывание (другой runID или другая сессия) — новое решение.
+
+#### 19.5.3. Две идентичности: sessionID и runID
+
+Одного `sessionID` недостаточно: пользователь может возобновить **ту же** сессию после
+перезапуска OpenCode. Нужны две привязки:
+
+| Идентификатор | Источник | Смысл |
+|---|---|---|
+| `sessionID` | OpenCode event/hook | логическая сессия |
+| `runID` | плагин при своём старте (UUID) | конкретный запуск процесса/сервера |
+
+`runID` меняется при новом запуске OpenCode/плагина, даже если `sessionID` прежний.
+Это отличает «продолжаю ту же активную работу» от «возобновил сессию после прерывания».
+
+#### 19.5.4. Session lease
+
+Плагин ведёт `workflow/sessions/<sessionID>.json`:
+
+```json
+{
+  "sessionID": "ses_…",
+  "runID": "run_…",
+  "startedAt": "…",
+  "heartbeatAt": "…",
+  "pid": 1234
+}
+```
+
+- `runID` генерируется при инициализации плагина;
+- heartbeat обновляется на prompt/context;
+- если `runID` в файле не совпадает с текущим — старая сессия считается прерванной;
+- старый claim с другим `runID` не даёт права на finish/claim без нового решения.
+
+#### 19.5.5. Claim lifecycle (обязательный сценарий)
+
+Сценарий пользователя:
+
+1. `continue` создан.
+2. `claim` получен, `consumed`.
+3. Агент выполнил часть работы.
+4. Сессия прервана.
+5. Пользователь возобновляет **ту же** сессию с прежним `sessionID`.
+
+Поведение:
+
+| Шаг | Действие |
+|---|---|
+| 1 | `recover --continue` пишет decision с sessionID/runID/checkpoint/HEAD |
+| 2 | `claim` проверяет и потребляет decision; claim получает sessionID/runID |
+| 3 | checkpoint в ходе работы; claim активен |
+| 4 | процесс/сессия прерывается; **новый runID** при следующем старте |
+| 5 | `open`/`context` видят claim.runID != current runID → `stale claim`, `требуется решение` |
+| 6 | `claim` без нового `continue` → отказ; старый claim не используется |
+| 7 | `finish` без нового valid claim → отказ; старый claim не годится |
+
+**Ключевое:** привязка к `sessionID` сама по себе не решает шаг 5. Нужен `runID` и
+проверка claim/decision.
+
+#### 19.5.6. Как обнаруживается прерывание
+
+| Сигнал | Доступность | Поведение |
+|---|---|---|
+| Новый runID плагина | есть при перезапуске OpenCode/плагина | claim/decision старого runID → `stale`; новое решение |
+| `session.error` с `MessageAbortedError` | event API 1.18.21 | пометить claim/decision `interrupted`; новое решение |
+| `session.status` `idle` | event API | **не** считать прерыванием: это конец хода, сессия жива |
+| `session.deleted` | event API | сессия завершена; claim stale |
+| Внезапное убийство процесса | события может не быть | новый runID при старте; старый claim stale |
+| Нет сигнала/нет runID | ограничение | fail-closed: recovery continue/claim/finish недоступны до решения |
+
+`session.idle` нельзя использовать как «сессия прервана»: агент штатно завершает каждый
+ход. Отличать надо runID/claim epoch, а не idle.
+
+#### 19.5.7. Если OpenCode не сообщил причину завершения
+
+- После перезапуска новый `runID` уже является доказательством нового запуска.
+- Внутри того же процесса без `session.error`/abort сигнала достоверно определить
+  «прерывание» **невозможно**. Система не должна делать вид, что определила его.
+- Если сигнал есть (`MessageAbortedError`, новый runID, удаление сессии) — fail-closed:
+  старый claim не используется для finish; требуется решение.
+- Если сигнал отсутствует и процесс жив, система может не отличить тихий abort от idle;
+  claim может остаться активным. Это **принятое документированное ограничение API**.
+- Per-turn confirmation в MVP **не вводится**.
+- Если состояние можно распознать как неопределённое (нет lease/runID, lease/claim
+  несогласованы, сигнал противоречив), новые recovery-операции, требующие авторизации,
+  работают **fail-closed**.
+- Полностью закрыть окно тихого abort можно только изменением lifecycle API OpenCode
+  (обязательное событие завершения), чего в текущем API нет.
+- `open`/`recover` показывают последнее достоверное состояние и «причина завершения
+  неизвестна», а не выдумывают событие.
+
+#### 19.5.8. Перезапуск OpenCode и возобновление сессии
+
+- Новый процесс → новый `runID` → все старые claim/continue `stale`.
+- Тот же `sessionID`, новый `runID` → **новое решение**.
+- Тот же `runID`, тот же `sessionID`, штатный idle → разрешение/claim могут
+  продолжаться; это не прерывание.
+- `compaction` не меняет runID/sessionID; синтетический auto-continue после compaction
+  должен быть отключён при recovery (см. §19.10).
+
+#### 19.5.9. Ограничение области
+
+- №52 не открывает №53.
+- `recover 52 --continue` не меняет решение №53.
+- Массового `--all` нет.
+- Claim одной задачи не даёт прав на другую.
+
+#### 19.5.10. Если session/runID недоступны
+
+- `recover --details` работает (read-only).
+- `recover --continue`, recovery `claim`, `finish` — **fail-closed**.
+- Нельзя подменять sessionID на `owner` или произвольный `--session`: новый чат того же
+  агента смог бы автоматически продолжить.
+- Обычные (не recovery) задачи могут работать по текущему claim-протоколу; recovery
+  требует plugin context + live lease; env сам по себе недостаточен.
+
+#### 19.5.11. Доверие к идентификаторам и подмена env
+
+`PROTOCOL_SESSION`/`PROTOCOL_RUN_ID` — **транспорт, а не доказательство**. Shell-команда
+может переопределить переменные (`$env:...` в PowerShell, `VAR=... command` в shell).
+Поэтому движок проверяет их не как доверенные, а как **кандидатов**:
+
+1. `sessionID`/`runID` должны совпасть с **живым session lease** из
+   `workflow/sessions/<sessionID>.json`.
+2. `runID` должен совпадать с текущим runID; старый/повторно использованный runID →
+   `stale`.
+3. `sessionID` без lease/с чужим lease → отказ.
+4. `claim` должен содержать те же session/runID; иначе `finish`/continuation → отказ.
+5. `workflow/recovery/<task>.json` должен ссылаться на тот же runID/checkpoint/HEAD.
+
+Ограничения:
+
+- тот же OS-пользователь может прочитать/изменить lease, claim и recovery-файлы;
+  криптографической подписи в OpenCode/CLI нет;
+- поэтому система **не защищает от злонамеренного агента с полным shell-доступом**;
+- она защищает от устаревших env/claim, случайного переиспользования и нового запуска;
+- Stage 3 spike должен проверить, можно ли запретить `PROTOCOL_*`-присваивания и прямые
+  `recover --continue` через `tool.execute.before`/`permission.ask`; если нельзя —
+  зафиксировать остаточный риск и fail-closed для отсутствующих/несогласованных данных.
+
+`recover --continue`, recovery `claim` и `finish` **не считают env доверенным** только
+по факту наличия. Без lease/совпадения — отказ.
+
+---
+
+### 19.6. Checkpoint: рабочие, остановка, авария, финал
+
+#### 19.6.1. Типы
+
+| Тип | Когда | Разрешение | Может авторизовать? |
+|---|---|---|---|
+| `working` | в ходе разрешённой задачи | active claim/continue | нет; это следствие |
+| `stop` | штатная остановка/передача | не требуется | **нет** |
+| `emergency` | аварийная фиксация после сбоя | не требуется | **нет** |
+| `final` | `finish` авторизованной задачи | claim/continue или retry | **нет** |
+
+В checkpoint добавить `kind` и `authorization`:
+
+```json
+"kind": "working|stop|emergency|final",
+"authorization": {
+  "kind": "claim|continue|none|finalization",
+  "session": "…",
+  "runID": "…",
+  "claimId": "…"
+}
+```
+
+#### 19.6.2. Рабочий checkpoint
+
+- Разрешён только при активном claim/continue для этой задачи и сессии.
+- Без разрешения `checkpoint N` → отказ с указанием `recover N`.
+- Не может быть создан «на всякий случай» агентом до решения.
+
+#### 19.6.3. Штатная остановка (`checkpoint --stop`)
+
+- Агент может инициировать **только в ответ на явное указание пользователя** остановить,
+  завершить или отложить текущую задачу.
+- Явно помечается `kind:"stop"`, `authorization.kind:"none"`.
+- Сохраняет доступное состояние, не меняет TASKS/state, не создаёт permission.
+- **Не разрешает** claim, finish или автоматическое продолжение.
+- **Не заменяет** решение пользователя `leave`, `continue` или `cancel`.
+- `open`/`recover` показывают её, но claim/finish всё равно требуют решение.
+- Не считается рабочим прогрессом для автоматического продолжения.
+
+#### 19.6.4. Аварийная фиксация (`checkpoint --emergency`)
+
+Агент может инициировать **самостоятельно**, когда обнаруживает нештатное прерывание,
+ошибку или необходимость best-effort фиксации доступного состояния. Это явная команда,
+но не гарантия при внезапном убийстве процесса: единого hook «процесс убит» в API нет.
+
+Реальные события/ситуации:
+
+| Ситуация | Сигнал | Можно ли создать точку |
+|---|---|---|
+| Штатная остановка по явному указанию пользователя | команда пользователя | `--stop` |
+| Остановка/отложение по решению агента без указания | ошибка/авария | `--emergency`, не `--stop` |
+| Ошибка инструмента | `tool.execute.after`/`session.error` (если есть) | `--emergency` после ошибки |
+| Ошибка модели | `session.error` (не всегда abort) | `--emergency`, если агент ещё жив |
+| Остановка сессии | `session.deleted`/`session.status` | точка уже могла быть создана; новую не гарантирует |
+| Внезапное убийство процесса | события может не быть | **гарантии нет**; используется последняя точка |
+
+- `kind:"emergency"`, `authorization.kind:"none"`.
+- **Не разрешает** claim, finish или автоматическое продолжение.
+- **Не заменяет** решение пользователя `leave`, `continue` или `cancel`.
+- Не является разрешением; `recover` всё равно спрашивает.
+- Если процесс убит, новой точки не появляется; используется последняя
+  `working`/`stop`/`emergency`.
+- Запрещено трактовать emergency/stop как `continue`.
+- `session.idle` не является аварией: это нормальное завершение хода.
+- `MessageAbortedError` — явный abort; можно пометить прерывание, но это событие
+  доступно только если API его доставил.
+
+#### 19.6.5. Финальная точка
+
+- Создаётся только `finish` после авторизованной работы.
+- `kind:"final"`; `finish`-блок с before/after.
+- Не является разрешением на новую работу.
+- Legacy final без блока — `legacy_final`, не автопродолжение.
+
+#### 19.6.6. Запрет обхода
+
+`checkpoint --stop/--emergency` не должны:
+
+- менять TASKS/state;
+- создавать `continue`;
+- сбрасывать `leave`;
+- разрешать `claim`;
+- автоматически запускать работу.
+
+`check` должен показывать stop/emergency как «снимок без разрешения».
+
+---
+
+### 19.7. Механизм безопасной отмены и ограничения
+
+#### 19.7.1. Что хранит checkpoint
+
+Checkpoint содержит:
+
+- путь, `s`, `h`, `i`, `z`, `m`, `o`, `approx`;
+- **не содержит** содержимое, diff, baseline, полный список чистых файлов.
+
+Следствия:
+
+- восстановить содержимое из checkpoint нельзя;
+- baseline — только Git (`HEAD`/индекс), если файл был чистым на checkpoint;
+- файл, грязный на checkpoint, имеет неизвестный baseline;
+- принадлежность изменения задаче не доказывается.
+
+#### 19.7.2. Обязательные условия cancel
+
+1. Задача открыта; final/pending нет.
+2. Есть валидный checkpoint (не final).
+3. Нет активных чужих claims/sessions; только текущая.
+4. Git доступен; HEAD и ветка совпадают с checkpoint.
+5. Для каждого пути:
+   - не был грязным в checkpoint (`cp.git.files` не содержит путь);
+   - не встречается в checkpoint другой задачи;
+   - состояние однозначно сопоставимо с `cp.head`.
+6. Нет staged-изменений в затрагиваемых путях. **Автоматическая отмена staged в MVP
+   запрещена; `--allow-staged` не существует.**
+7. Пользователь увидел точный список и выполнил `--cancel --apply`.
+8. Для каждого untracked — отдельное `--confirm-untracked <path>` и повторная проверка.
+
+Иначе — `refused`, ноль изменений. Это штатный результат.
+
+#### 19.7.3. Разделение изменений
+
+| Тип | Поведение |
+|---|---|
+| tracked, чистый на checkpoint | `git restore --source=<cp.head> --worktree -- <path>` |
+| tracked, staged | **refuse**; ручное решение вне системы |
+| tracked, грязный на checkpoint | refuse: baseline неизвестен |
+| tracked, удалён | restore из `cp.head`; staged-удаление → refuse |
+| untracked, путь есть в плане | только по `--confirm-untracked`, после recheck; происхождение не доказано |
+| untracked, был в checkpoint | refuse |
+| путь в другом checkpoint | refuse |
+| HEAD/ветка изменились | refuse |
+
+#### 19.7.4. Untracked: точный протокол
+
+1. `recover N --cancel` показывает список с нормализованным `p`, `h`, `z`, `m`.
+2. Путь обязан:
+   - быть нормализован (`path.resolve`/`path.relative`, без `..`);
+   - находиться внутри рабочей директории;
+   - не быть абсолютным/внешним/ glob/маской.
+3. Пользователь подтверждает **каждый** точный путь:
+   `--confirm-untracked "path"` (повторяемый флаг; по одному на файл).
+4. Перед удалением:
+   - `lstat`;
+   - hash/размер/mtime;
+   - сравнить с отчётом.
+5. Если файл изменился после подтверждения — **refused**, ничего не удалять.
+6. Если путь не подтверждён — не удалять.
+7. Если `h` нет (`h=null`/`redacted`/unreadable) — refuse.
+8. Совпадение `h/z/m` доказывает только «файл не изменился с момента плана», **не**
+   принадлежность задаче. Если происхождение неоднозначно — refuse.
+9. Удаление запрещено, если путь встречается в другом checkpoint.
+10. Никакого `git clean`, удаления по маске/каталогу, массового удаления.
+11. Отказ — штатный результат; файл остаётся.
+
+#### 19.7.5. Staged
+
+- Любой staged-путь в зоне cancel → `refused`.
+- Причина: сброс индекса может уничтожить подготовленные чужие изменения.
+- В MVP нет флага обхода. Пользователь может разобраться вручную; система не делает
+  это автоматически.
+
+#### 19.7.6. Коммиты и завершённая работа
+
+- `HEAD != cp.head` → refuse.
+- Не делать `reset`/`checkout .`/`clean`.
+- Не трогать TASKS/STATUS/LOG/state.
+- Не трогать пути других задач/завершённых работ.
+
+#### 19.7.7. Отказ
+
+Вывод:
+
+- причина;
+- список путей, которые не будут тронуты;
+- что делать вручную;
+- нулевые изменения.
+
+---
+
+### 19.8. Условия обнаружения незавершённой работы
+
+`recoveryRequired(root)`:
+
+1. checkpoint `working`/`stop`/`emergency` + задача открыта;
+2. final + `tasks_pending`/`state_pending`/`conflict_*`;
+3. TASKS `В РАБОТЕ`/`ПЕРЕХВАЧЕНА` + claim/checkpoint;
+4. `В РАБОТЕ` без checkpoint — «нет снимка»: continue/leave возможны, cancel запрещён.
+
+Не считать:
+
+- `СВОБОДНА` без checkpoint (backlog);
+- `ГОТОВА` + final done;
+- `leave`-задачу — показывать отдельно как «отложена», не как «немедленно решить».
+
+`open` показывает список и краткий статус; полный отчёт — `recover`.
+
+---
+
+### 19.9. Изменения CLI и API движка
+
+#### 19.9.1. `recover`
+
+```
+protocol recover <N> [--details]
+protocol recover <N> --continue          # sessionID/runID только из plugin env + lease
+protocol recover <N> --leave
+protocol recover <N> --cancel
+protocol recover <N> --cancel --apply [--confirm-untracked <path> ...]
+```
+
+- `recover N` = `--details`;
+- `--details` показывает только сохранённые поля, включая `checked`; не читает логи и не
+  запускает тесты;
+- `--continue` без `PROTOCOL_SESSION`/`PROTOCOL_RUN_ID` от плагина → отказ;
+  произвольный `--session` не принимается;
+- `--leave` без TTL;
+- `--cancel` только план;
+- `--apply` обязателен;
+- staged не поддерживается, флага нет;
+- коды: `0` успех/отчёт, `1` ошибка ввода, `2` требуется решение/конфликт,
+  `3` cancel refused (штатно).
+
+#### 19.9.2. Интеграция
+
+| Команда | Изменение |
+|---|---|
+| `open` | список `RECOVERY REQUIRED` + краткий статус; без полного отчёта |
+| `next` | при незавершённой задаче — «требуется решение», не следующий шаг |
+| `contextText` | P1-баннер `ТРЕБУЕТСЯ РЕШЕНИЕ`; подробности в `recover` |
+| `check` | валидация решений, stop/emergency, finalization, runID/session |
+| `claim` | gate + consume + запись runID/session в claim |
+| `finish` | gate по claim текущего runID; idempotent finalization |
+| `checkpoint` | `working` gate; `--stop` только по указанию пользователя; `--emergency` агент может сам; оба non-authorizing |
+| `recover` | новый процесс; read-only/details по умолчанию |
+
+#### 19.9.3. Finish-правила
+
+- **Обычный finish** без валидного claim текущего runID/session или `continue` → отказ.
+  Старый claim после прерывания (runID mismatch), просроченный или чужой claim не
+  считается разрешением.
+- **Авторизованный finish**: active claim/continue для задачи; final-точка.
+- **Повторный finish**:
+  - final + TASKS/state after → `done`, идемпотентно;
+  - final + tasks after/state before → только state;
+  - final + tasks before/state before → дозавершить;
+  - конфликт → отказ, ничего не перезаписывать;
+  - legacy final → `legacy_final`, не автопочинка.
+- **Незавершённая финализация** уже авторизованной задачи разрешена без нового
+  `continue`, если final-точка содержит `authorization` (claim/continue) и CAS сходится.
+- Final-точка должна хранить `authorization` (kind/session/runID/claimId), иначе retry
+  не считается авторизованным.
+
+---
+
+### 19.10. Интеграция с плагином OpenCode
+
+#### 19.10.1. Фактическая проверка API (на этой машине)
+
+Проверено:
+
+- OpenCode Desktop/CLI: **2.4.2**;
+- `@opencode-ai/plugin`: **1.18.21**;
+- `@opencode-ai/sdk`: **1.18.21**.
+
+Установленный `@opencode-ai/plugin` 1.18.21 в типах `Hooks` предоставляет, в частности:
+
+- `event` — события SDK;
+- `chat.message`, `chat.params`, `chat.headers`;
+- `tool.execute.before` / `tool.execute.after` — с `sessionID`;
+- `shell.env` — с `sessionID?`/`callID?`, output — `env`;
+- `experimental.session.compacting` — с `sessionID`;
+- `experimental.compaction.autocontinue` — `enabled` (по умолчанию `true`);
+- `permission.ask`, `command.execute.before`.
+
+Типы событий SDK включают `session.status` (`busy|idle|retry`), `session.idle`,
+`session.compacted`, `session.error` (включая `MessageAbortedError`), `session.deleted`.
+`session.idle` — **штатный конец хода**, не признак прерывания.
+
+**Важное расхождение:** текущий `skeleton/.opencode/plugins/protocol/index.js` использует
+`ctx.session.hook("context")`, `ctx.session.hook("prompt")`, `ctx.tool.hook(...)` и
+`ctx.permission.hook(...)`. Эти имена **не видны** в типах `Hooks`/`PluginContext`
+установленного пакета 1.18.21. Текущий плагин может работать через legacy/недокументированный
+слой, но это нужно доказать отдельным Stage 3-спайком. Нельзя проектировать Stage 3 на
+предположении, что `ctx.session.hook` и `shell.env` доступны одновременно.
+
+#### 19.10.2. Как передать sessionID
+
+Предпочтительный механизм — **`shell.env`** установленного API:
+
+```
+input:  { cwd, sessionID?, callID? }
+output: { env: { PROTOCOL_SESSION, PROTOCOL_RUN_ID, ... } }
+```
+
+- плагин получает `sessionID` от OpenCode;
+- генерирует `runID` при инициализации;
+- пишет/обновляет session lease;
+- добавляет `PROTOCOL_SESSION`/`PROTOCOL_RUN_ID` в env shell-команды.
+
+Движок читает env как кандидата и сверяет с session lease; произвольный `--session`
+не принимается. Env не является криптографическим доказательством (см. §19.1.3/§19.5.11).
+
+Если `shell.env` недоступен в фактическом legacy-слое:
+
+- `recover --details`/`--leave` работают;
+- `recover --continue`, recovery `claim`, `finish` — **fail-closed**;
+- не подменять sessionID аргументом/`owner`.
+
+Остаточный риск: env можно переопределить в shell-команде. Поэтому Stage 3 должен
+дополнительно ограничить прямые вызовы `recover --continue` (tool/permission guard);
+env остаётся кандидатом и сверяется с lease. Абсолютной криптографической гарантии на
+уровне CLI нет и не заявляется.
+
+#### 19.10.3. Когда пользователь увидит запрос
+
+| Событие | Что делает плагин | Что делает агент |
+|---|---|---|
+| Новый запуск | `session.context`/`chat.message` добавляет `RECOVERY REQUIRED` + список | показывает отчёт, ждёт |
+| Продолжение сессии | `session.prompt`/`chat.message` добавляет краткий баннер | предлагает `recover N` |
+| Compaction | `experimental.session.compacting` добавляет контекст; `experimental.compaction.autocontinue` = `false` при recovery | не продолжает автоматически |
+| Несколько задач | список; без `--all` | `recover` по одной |
+
+`experimental.compaction.autocontinue` существует в 1.18.21 и по умолчанию включён.
+Если его не выключить, compaction может добавить synthetic user «continue» и нарушить
+запрет автопродолжения. Это обязательный Stage 3-пункт.
+
+#### 19.10.4. Ответственность
+
+- движок обнаруживает/хранит/проверяет;
+- плагин передаёт sessionID/runID и текст баннера;
+- агент показывает отчёт и ждёт;
+- пользователь выбирает;
+- только `recover`/`--apply` меняет.
+
+Текст в контексте **не** является разрешением. Плагин не вызывает `claim`/`finish`/
+`recover`; Stage 3 может добавить tool-гейт, но не заменяет CLI.
+
+#### 19.10.5. Ограничения API
+
+- Нет модального диалога; только текст в context/prompt.
+- Нет события «процесс убит»; runID при следующем старте — единственный надёжный сигнал.
+- `session.idle` не считать прерыванием.
+- `MessageAbortedError` — явный abort; другие ошибки не всегда означают прерывание.
+- Совместимость текущего legacy-плагина с `shell.env`/`event` 1.18.21 не доказана.
+- Более старые версии могут не иметь этих хуков; тогда fail-closed.
+
+#### 19.10.6. Обязательный Stage 3 spike (acceptance gate)
+
+До принятия интеграции проверить на OpenCode **2.4.2**. Каждый пункт имеет PASS/FAIL:
+
+| # | Проверка | PASS | FAIL |
+|---|---|---|---|
+| 1 | Загрузка плагина | плагин загружен, хуки зарегистрированы | ошибка/хуки не вызваны |
+| 2 | Legacy hooks | `session/tool/permission` вызываются с sessionID | не вызываются/падают |
+| 3 | `shell.env` | env реально попадает в shell-команду | нет hook/игнорируется |
+| 4 | `event` | приходят status/idle/error/compacted | событий нет |
+| 5 | sessionID | непустой, стабилен в сессии | отсутствует/меняется |
+| 6 | runID | новый при старте, стабилен внутри процесса | не меняется/хаотичен |
+| 7 | Compaction | `autocontinue=false` → нет synthetic continue | работа продолжается автоматически |
+| 8 | Старый claim | после нового runID отклоняется | принимается |
+| 9 | Env override | подмена блокируется/детектируется | не детектируется |
+| 10 | Finish/fail-closed | старый claim не даёт finish; uncertain → отказ | старый claim проходит |
+
+Если хотя бы один пункт FAIL — интеграция **не принимается**. Нужно пересмотреть адаптер/
+механизм передачи sessionID, а не ослаблять требования безопасности.
+
+---
+
+### 19.11. Распределение по Stage 2–5
+
+| Stage | Содержание |
+|---|---|
+| **S2.7** | detection, `recover` details/continue/leave, recovery-файл, gating `claim`/`finish`/working checkpoint, `open`/`next`/`context`-баннеры, `check`-валидация, T40–T52, T61–T63, T65–T67, T69–T70, T72–T75 |
+| **S2.8** | cancel plan/apply, untracked per-file confirm, staged refusal, T53–T60, T76–T78 |
+| **S3** | плагин: context/prompt-баннер, shell.env/event, no auto, compaction, **обязательный spike §19.10.6**, T64/T68/T71/T73 |
+| **S4** | `AGENTS.md`: правило «не продолжать без `recover --continue`» |
+| **S5** | документация, установщик, релиз, чистая установка |
+
+S2.7/S2.8 — подэтапы Stage 2, не новый Stage. Последовательность S1→S2→S3→S4→S5
+сохраняется.
+
+---
+
+### 19.12. Затрагиваемые файлы и функции
+
+| Файл | Изменение |
+|---|---|
+| `skeleton/workflow/tools/protocol.mjs` | `recoveryDir`, `readRecovery`, `writeRecovery`, `recoveryRequired`, `recoveryDetails`, `cmdRecover`, `continueDecision`, `consumeContinue`, `cancelPlan`, `isCancelSafe`, `applyCancel`, `finalizationStatus`, `assertTrustedContext`/session lease; gates в `cmdClaim`/`cmdFinish`/`cmdCheckpoint`; `cmdOpen`/`cmdNext`/`cmdCheck`/`contextText`/`HELP` |
+| `skeleton/workflow/tools/protocol.test.mjs` | T40–T78 |
+| `skeleton/.gitignore` | `workflow/recovery/` |
+| `skeleton/.opencode/plugins/protocol/index.js` | S3: `shell.env` (`PROTOCOL_SESSION`/`RUN_ID`), event/compaction, баннер/гейт |
+| `skeleton/AGENTS.md` | S4: правило |
+| `README.md`, `install/README.md` | S5 |
+| `project/modules/checkpoint-recovery-plan.md` | только после утверждения addendum |
+| `state.json`, TASKS/STATUS/LOG, `install.ps1` | не менять в S2.7/S2.8 |
+
+---
+
+### 19.13. Тестовые сценарии
+
+| # | Сценарий |
+|---|---|
+| T40 | detection: checkpoint/interrupted/finalization |
+| T41 | details read-only (hash до/после) |
+| T42 | continue без plugin env/lease → отказ; с env+lease → active |
+| T43 | claim consume; повторный claim → отказ |
+| T44 | тот же sessionID, новый runID → invalid; checkpoint/HEAD mismatch |
+| T45 | continue №52 не открывает №53 |
+| T46 | leave persist; TASKS не меняется; claim блокирован; чужой claim → held |
+| T47 | leave + новый checkpoint/HEAD: задача видна, автопродолжения нет |
+| T48 | working checkpoint без claim/continue → отказ |
+| T49 | stop/emergency checkpoint без разрешения; не авторизует |
+| T50 | finish без claim/continue → отказ |
+| T51 | авторизованный finish + CAS; idempotent after |
+| T52 | finalization pending/conflict; retry/refusal |
+| T53 | cancel safe: tracked clean restore |
+| T54 | cancel dirty baseline → refused |
+| T55 | cancel HEAD/branch changed → refused |
+| T56 | cancel staged → refused; no `--allow-staged` |
+| T57 | untracked exact list; per-file confirm; recheck |
+| T58 | untracked changed after confirm → refused |
+| T59 | cancel other checkpoint/active session → refused |
+| T60 | cancel не меняет TASKS/STATUS/LOG/state; commits untouched |
+| T61 | multiple tasks: per-task decisions, no mixing |
+| T62 | open list vs recover details; no auto |
+| T63 | atomic recovery write; no .tmp/secrets |
+| T64 | plugin prompt/context only text (Stage 3 integration) |
+| T65 | session lease: new runID with same sessionID → stale claim/decision |
+| T66 | `session.idle` не инвалидирует claim/decision |
+| T67 | `session.error` MessageAbortedError → interrupted; new decision |
+| T68 | `shell.env` transport (Stage 3 spike): env without `--session`; missing → fail-closed |
+| T69 | continue→claim→нормальный idle: claim остаётся валидным |
+| T70 | continue→claim→перезапуск/новый runID: старый claim недействителен |
+| T71 | continue→claim→compaction: нет авто-продолжения |
+| T72 | тихий обрыв/неопределённое состояние: fail-closed |
+| T73 | подмена env/claim: lease mismatch → отказ (или подтверждённая защита) |
+| T74 | finish с действующим claim текущего runID: разрешён |
+| T75 | finish со старым/чужим claim: запрещён |
+| T76 | untracked path вне root/absolute/`..` → refused |
+| T77 | h/z/m совпали, но путь в другом checkpoint/происхождение неоднозначно → refused |
+| T78 | mass/glob/`git clean` запрещены; only exact paths |
+
+---
+
+### 19.14. Критерии приёмки
+
+1. Незавершённая задача обнаруживается отдельно от backlog.
+2. `recover --details` — read-only; полный отчёт.
+3. `continue` без plugin env/lease/session/runID → отказ; с ними → одноразовое; claim consume.
+4. Тот же sessionID, новый runID / другой checkpoint/HEAD → новое решение; `session.idle`
+   не инвалидирует. Неопределённое состояние claim (нет lease/runID/сигнала) → fail-closed.
+5. `leave` persists; TASKS не меняется; автопродолжения нет; при чужом claim — `held`
+   без изменения claim.
+6. Working checkpoint без разрешения → отказ; stop/emergency non-authorizing.
+7. `finish` без авторизации → отказ; авторизованный/idempotent — разрешён.
+8. `cancel` staged → refused; untracked exact normalized path per-file confirm + recheck;
+   происхождение не считается доказанным.
+9. Cancel не трогает коммиты/чужие/завершённые/TASKS/state.
+10. `open`/`next`/`context` не запускают работу.
+11. Несколько задач — per-task.
+12. Все Stage 2-тесты + Stage 1 regression.
+13. Stage 3 spike §19.10.6 подтверждает загрузку плагина, legacy hooks, `shell.env`, `event`,
+    sessionID/runID, compaction и невозможность старого claim; иначе интеграция не принята.
+14. `PROTOCOL_SESSION`/`RUN_ID` не считаются доверенными без live lease; env/claim
+    mismatch → fail-closed.
+15. Плагин/установщик не менялись до S3/S5.
+
+---
+
+### 19.15. Риски, ограничения, нерешённые вопросы
+
+#### 19.15.1. Риски
+
+| Риск | Смягчение |
+|---|---|
+| Невозможно доказать авторство изменений | cancel только clean baseline/HEAD; иначе refused |
+| Dirty-at-checkpoint | refuse |
+| Staged | refuse; нет обхода |
+| Untracked | per-file confirm + recheck; иначе refuse |
+| Чужие сессии/задачи | проверка claims/sessions/other checkpoints |
+| Continue переживает рестарт | session binding + consume |
+| Плагин не может диалог | CLI/agent; плагин только текст |
+| `leave` потеряется | persistent file; no TTL |
+| Несколько задач | per-task |
+| `checkpoint --stop` как обход | `authorization:none`; gates |
+| Тесты медленные | unit/Git split; критерий времени |
+| Session ID недоступен | refuse continue; Stage 3 UX |
+
+#### 19.15.2. Ограничения
+
+- Нет содержимого/baseline — cancel ограничен.
+- Нет daemon/timer.
+- Нет модального UI.
+- `workflow/recovery/` локальный; при переносе машины решение теряется.
+- `checked` — заявленная проверка, не доказанный тест.
+- `finish` finalization retry требует `authorization` в final-точке.
+- Установленный `@opencode-ai/plugin` 1.18.21 имеет `shell.env`/`event`, но текущий
+  плагин использует `ctx.session.hook` и не импортирует эти типы; совместимость не
+  доказана.
+- `shell.env` можно переопределить в shell-команде; это не криптографическая гарантия.
+- `workflow/recovery/`, `claims/`, `sessions/` — обычные файлы; тот же OS-пользователь
+  может их изменить. Система не защищает от злонамеренного агента с полным shell-доступом.
+- `session.idle` — нормальный конец хода, не прерывание.
+- Внезапное убийство процесса не даёт события; runID при следующем старте — только
+  косвенный признак.
+- Внутри одного процесса без `MessageAbortedError`/`session.error` невозможно отличить
+  штатный idle от тихого обрыва; claim может остаться активным. Это остаточное
+  ограничение API.
+- `experimental.compaction.autocontinue` по умолчанию `true`; его нужно выключать при
+  recovery, иначе compaction может запустить synthetic continue.
+- Старые версии OpenCode могут не иметь нужных hooks; тогда fail-closed.
+
+#### 19.15.3. Вопросы, требующие решения
+
+Решение «локально, в `workflow/recovery/`, вне Git» уже зафиксировано пользователем и не
+пересматривается. Threat model same-user spoofing и тихий abort также зафиксированы:
+они вне scope/приняты как ограничение API, per-turn confirmation в MVP не вводится.
+
+1. Доступен ли `shell.env`/`event` в фактическом legacy-слое плагина? Нужен Stage 3
+   spike; если нет — `continue` fail-closed.
+2. Достаточно ли явной команды `checkpoint --stop` или её должен инициировать только
+   пользователь? (Рекомендация: явная команда, non-authorizing.)
+3. Достаточно ли повторяемого `--confirm-untracked <path>` на файл? (Рекомендация: да,
+   по одному пути на флаг.)
+
+#### 19.15.4. Минимальная реализация
+
+1. `workflow/recovery/<task>.json` + `recover`.
+2. Detection + details + leave/continue + gates.
+3. `continue` requires plugin context (session/runID) + lease; consumed by claim.
+4. Working checkpoint gate; stop/emergency non-authorizing.
+5. Finish gate + authorized retry.
+6. Cancel only clean tracked; staged/untracked safe rules.
+7. Stage 3 spike; then plugin/AGENTS.
+
+---
+
+### 19.16. Приложение: соответствие решениям пользователя
+
+| Решение | Как учтено |
+|---|---|
+| Локально `workflow/recovery/`, не state | §19.4 |
+| Same-user malicious spoofing вне scope; env/lease/claim без crypto | §19.1.3, §19.5.11 |
+| Тихий abort — ограничение API; per-turn не в MVP | §19.5.6–5.8, §19.15.2 |
+| Stage 3 spike — обязательный gate | §19.10.6, §19.11 |
+| Continue без TTL, task+checkpoint+HEAD+session+runID, claim consume | §19.5 |
+| Рабочий checkpoint без разрешения запрещён; stop/emergency исключения | §19.6 |
+| Untracked per-file confirm + normalized path + recheck | §19.7.4 |
+| Staged auto-cancel запрещён, без `--allow-staged` | §19.7.5 |
+| Finish без разрешения запрещён; authorized idempotent | §19.9.3 |
+| Leave не меняет TASKS | §19.3.1, §19.4.3 |
+| Full report via recover; open list | §19.2, §19.8, §19.9.2 |
+| S2.7/S2.8 inside Stage 2 | §19.11 |
+
+---
+
+## 20. MVP Variant A — актуальный объём спецификации (редакция 5)
+
+> **Заменяет 4.1.** §19 сохранён как история. Механизмов, которых нет в §20, в MVP нет.
+> Stage 1 не меняется. Реализация начинается только после отдельного «делай».
+
+### 20.1. Что осталось в обязательном объёме
+
+1. **Обнаружение незавершённой задачи.** Open task с последним валидным checkpoint
+   (`in_progress`/`blocked`/`handoff`) или активным claim считается требующей решения.
+   Обычная `СВОБОДНА` без checkpoint — backlog, не recovery.
+2. **Отчёт.** `recover N`/`--details`: задача, TASKS-статус, последняя точка
+   (`done/checked/started/left/next/problems`), файлы и Git-дрейф через `diffSnapshot`,
+   верхняя запись LOG. Только сохранённый `checked`; без логов тестов и запуска тестов.
+3. **Запрос решения.** `open`/`next`/`context` показывают `ТРЕБУЕТСЯ РЕШЕНИЕ` и
+   `recover N --details`; не продолжают работу.
+4. **Явное разрешение.** `recover N --continue`: пользователь разрешает продолжить
+   именно задачу N. Команда атомарно пишет решение со статусом `consumed` и сразу создаёт
+   claim; **активное `continue_ready` на диске не остаётся**. Работа не запускается.
+5. **Постоянное «Отложить».** `recover N --leave`: `workflow/recovery/<N>.json`, без TTL;
+   TASKS/state/checkpoint не меняются; claim/finish заблокированы до нового решения.
+6. **Безопасная отмена.** `recover N --cancel` — план, `--apply` — выполнение после
+   проверки; staged запрещён, untracked — только exact-path `--confirm-untracked`,
+   recheck перед удалением; при неопределённости — refused.
+7. **Запрет автоматического продолжения.** open/context/report не являются разрешением;
+   `claim` требует continue; `leave` блокирует; пользователь решает всегда.
+
+### 20.2. Что исключено из MVP
+
+| Механизм | Причина |
+|---|---|
+| runID/lease/heartbeat/sessionID | избыточны для минимального процесса; остаточный риск документирован |
+| CAS/final checkpoint/finalization status | Stage 1 `finish` остаётся как есть; crash ловит `check`; автофичи нет |
+| `checkpoint --stop/--emergency` | не нужны для обязательного сценария; обычный checkpoint Stage 1 остаётся |
+| отдельный Stage 3 spike | Stage 3 использует уже существующие хуки; нет новых API-предположений |
+| S2.1–S2.8 | заменены тремя этапами |
+| жёсткий P1-пересчёт `contextText` | отчёт через `recover`; `context` остаётся как в Stage 1 |
+| сложная recovery state machine | достаточно `none/needs_decision/left/claimed_working` |
+| активное `continue_ready` на диске | потребляется в той же команде; исключает устаревшее разрешение |
+
+### 20.3. Состояния
+
+TASKS-статус остаётся человекочитаемым реестром. Recovery-состояние computes:
+
+| Состояние | Условие |
+|---|---|
+| `none` | нет checkpoint/claims для задачи |
+| `needs_decision` | есть checkpoint/claim и нет `leave`/consume-решения |
+| `left` | в recovery-файле `action:"leave"` |
+| `claimed_working` | `recover --continue` создал claim; активного разрешения нет |
+
+`left` не меняет TASKS. `continue` не остаётся в `active`: запись сразу имеет `consumed`.
+При новом запуске нет активного `continue_ready`, которое можно повторно использовать.
+
+### 20.4. Recovery file
+
+```
+workflow/recovery/<task>.json
+{
+  "schema": 1,
+  "task": 52,
+  "action": "continue|leave|cancel",
+  "status": "active|consumed|applied|refused",
+  "decidedAt": "...",
+  "checkpointId": "...",
+  "note": "",
+  "cancel": null
+}
+```
+
+- локально, `.gitignore`;
+- «Отложить» живёт до явной смены, закрытия или отмены пользователем;
+- при смене checkpoint задача всё равно остаётся `left`, отчёт показывает дрейф;
+- **инвариант:** `action:"continue"` пишется только со статусом `consumed`; активных
+  continue-решений на диске не бывает.
+
+### 20.5. CLI
+
+```
+recover <N> --details
+recover <N> --continue
+recover <N> --leave
+recover <N> --cancel
+recover <N> --cancel --apply [--confirm-untracked "path"]
+```
+
+- `recover N --continue` — одно действие: проверить отсутствие активного `leave` и claim,
+  записать `consumed` и создать claim под `withLock`; работу не запускает;
+- повторный `--continue` при уже существующем consume/claim → отказ;
+- для задач с recovery-состоянием `claim N` без действующего claim и без свежего
+  consume-решения → отказ; обычные задачи без recovery используют claim как в Stage 1;
+- claim считается действующим только пока `expiresAt > now` (TTL 3 ч). Истёкший claim
+  игнорируется `open`/`claim`/`finish` и не блокирует новую работу; файл можно перезаписать
+  обычным `claim` без `--force`;
+- `finish` без claim → отказ; `left` → отказ; истёкший claim не является основанием;
+- `open` — список recovery; `next` — «требуется решение», не следующий шаг;
+- `context` — короткий banner; подробности в `recover`.
+
+Коды: 0 success, 1 validation, 2 decision required, 3 cancel refused.
+
+### 20.6. Безопасная отмена
+
+- задача открыта; нет final/незавершённой финализации в MVP — используется последний checkpoint;
+- HEAD/ветка совпадают с checkpoint;
+- нет чужих активных claims/sessions;
+- путь нормализован, внутри root, не в другом checkpoint;
+- staged affected → refuse (MVP);
+- dirty-at-checkpoint → refuse;
+- untracked: exact path, per-file confirm, recheck h/z/m; ambiguity → refuse;
+- apply: tracked — только `git restore --worktree -- <path>`; untracked — только подтверждённый
+  exact path; без `git reset`, `git clean`, `git checkout .`, без TASKS/state;
+- при любой неопределённости — `refused`, ноль изменений.
+
+### 20.7. Stage 3 (минимальная интеграция)
+
+- только уже используемые плагином `context`/`prompt`-подобные хуки и feature-detect;
+- plugin показывает recovery banner/consent, не запускает claim/finish/recover;
+- no `shell.env`, no `event`, no compaction API assumptions, no отдельный spike;
+- Kill-switch `PROTOCOL-ON` остаётся.
+
+### 20.8. Stage 4 (проверка/выпуск)
+
+- 44 Stage1 + Stage2 MVP tests; `GIT_EXE`; `git diff --check`;
+- AGENTS/README/STATUS/TASKS minimal docs; install self-check;
+- old project compatibility; no auto-continue.
+
+### 20.9. Тесты MVP
+
+- ordinary checkpoint / repeated / broken point;
+- open recovery status; details read-only; checked only;
+- no decision → claim/finish refuse;
+- continue → consume+claim в одной команде; second continue/claim refuse;
+- continue does not remain `active` on disk;
+- expired claim (TTL 3 h) ignored: does not block `recover --continue`/`claim`/`finish`;
+- old claim after simulated restart without new decision not reused;
+- leave persistent across runs; no TASKS change; claim/finish refuse;
+- cancel safe / dirty baseline / HEAD mismatch / other checkpoint / staged refuse /
+  untracked exact confirm / changed after confirm / ambiguous / mass-clean refuse;
+- no auto: open/next/context never claim/finish/delete;
+- plugin banner text only; regression 44 Stage1.
+
+### 20.10. Гарантии
+
+- никакое workflow-действие без решения пользователя;
+- leave persistent;
+- cancel only exact safe paths;
+- Stage1 checkpoint/hash/parser unchanged.
+
+### 20.11. Ограничения
+
+- после перезапуска активного `continue_ready` не существует: разрешение потребляется
+  сразу. Claim после Continue живёт по TTL 3 ч; истёкший claim игнорируется. Внутри TTL
+  старый claim не является новым Continue и не должен использоваться без явного решения
+  пользователя; без runID/lease это остаточный риск;
+- staged cancel not supported;
+- dirty baseline/ambiguous untracked → refuse;
+- crash in old finish detected by check, no CAS;
+- plugin cannot modal dialog; только текст;
+- workflow/recovery local, не в git.
+
+### 20.12. Критерии готовности MVP
+
+1. Незавершённая задача видна в open/next.
+2. `recover --details` read-only и полный.
+3. `continue` explicit, one-shot, consumed atomically with claim; no active permission on disk.
+4. `leave` persistent and non-authorizing.
+5. Claim/finish without decision refused; expired claim does not block new work.
+6. Cancel two-phase, exact, staged/foreign refused.
+7. No auto-continue.
+8. All tests green; Stage1 regression.
+9. Stages: exactly Stage 2, Stage 3, Stage 4.
+
+### 20.13. Stage coverage
+
+| Stage | Content |
+|---|---|
+| Stage 2 | protocol.mjs/protocol.test.mjs: discovery, report, recover, decisions, gates, cancel |
+| Stage 3 | plugin: recovery banner using existing hooks; no new API assumptions |
+| Stage 4 | tests, docs, install, release |
+
+---
+
+## 21. Пятое решение — «Завершить как есть» (`completed_early`)
+
+> Добавлено после ACCEPT Stage 2 и завершения Stage 3. Расширяет §20: при расхождении
+> в части `completed_early` действует §21. Остальные решения и Stage 1 не меняются.
+> Stage 4 не начинался.
+
+### 21.1. Команда и границы
+
+- `recover <N> --complete-early` — явное решение пользователя «Завершить как есть».
+- Команда не запускает агента, не продолжает задачу и не создаёт новую работу.
+- Continue / Leave / Cancel / Details сохраняют прежнее поведение.
+
+### 21.2. Отдельный закрытый статус
+
+- TASKS: `ЗАВЕРШЕНА ДОСРОЧНО (completed_early, <дата>)` — **не** `ГОТОВА`.
+- Шаг плана: `completed_early` — **не** `done`; `stepsDone` не увеличивается.
+- Оба статуса (`ГОТОВА`, `ЗАВЕРШЕНА ДОСРОЧНО`) считаются закрытыми для open/next/context,
+  checkpoint, claim, finish, recovery и архивации.
+- Задача исключается из списка незавершённых; `next` пересчитывается на решение или
+  следующий незакрытый шаг; активный claim снимается.
+
+### 21.3. История без фиктивного выполнения
+
+- `workflow/recovery/<N>.json`: `action:"completed_early"`, `status:"applied"`,
+  `completedEarly: { done, left, next, point, decidedAt }` — поля скопированы из последней
+  контрольной точки дословно.
+- `workflow/LOG.md`: новая верхняя запись
+  «Задача №N — завершена досрочно (completed_early)» с указанием решения пользователя
+  и сохранённых `done/left/next` **без отметки о выполнении**.
+- Checkpoint, рабочие файлы и незавершённые изменения не откатываются.
+
+### 21.4. Идемпотентность
+
+Повтор `recover <N> --complete-early` на уже `completed_early`: код 0, сообщение
+«уже завершена досрочно», TASKS/LOG/state/recovery остаются побайтово прежними.
+
+### 21.5. Протокольные документы
+
+- `details` остаётся доступным (read-only) и для early-задачи; отмена для закрытой задачи недоступна.
+- Плагин не показывает recovery banner для early-задачи (задача закрыта).
+- Установщик и документация — Stage 4; в этом изменении не трогаются.
+
+### 21.6. Тесты
+
+отдельный статус и отсутствие `ГОТОВА`; `completed_early` вместо `done` в шаге плана;
+сохранение `done/left/next` в recovery и LOG; LOG-top о решении пользователя;
+сохранение грязных файлов и checkpoint; исключение из open/next/context/checkpoint;
+блокировка claim/finish/continue/checkpoint; идемпотентность в новом процессе;
+работа без контрольной точки; снятие `leave` новым явным решением; отсутствие banner;
+полная регрессия Stage 1–3.

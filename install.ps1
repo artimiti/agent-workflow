@@ -109,6 +109,10 @@ $GIT_CANDIDATES = @(
 function Find-Tool {
   param([string]$Name, [string[]]$Candidates)
   if ($script:FakeMissing -contains $Name.ToLower()) { return $null }
+  # Переносной Git часто есть, но не в PATH: разрешить явно указать GIT_EXE.
+  if ($Name -eq 'git' -and -not [string]::IsNullOrEmpty($env:GIT_EXE) -and (Test-Path -LiteralPath $env:GIT_EXE)) {
+    return $env:GIT_EXE
+  }
   $cmd = Get-Command $Name -ErrorAction SilentlyContinue
   if ($cmd -and $cmd.Source) { return $cmd.Source }
   foreach ($c in $Candidates) {
@@ -284,6 +288,12 @@ function Copy-Skeleton {
   }
   if (-not (Test-Path -LiteralPath $Target)) { New-Item -ItemType Directory -Force -Path $Target | Out-Null }
   Copy-Item -Path (Join-Path $Skeleton '*') -Destination $Target -Recurse -Force
+  # Плагин включается флагом; файл в .gitignore, поэтому его создаёт установщик,
+  # а не шаблон. Существующий флаг пользователя не перезаписываем.
+  $flag = Join-Path $Target 'workflow\PROTOCOL-ON'
+  if (-not (Test-Path -LiteralPath $flag)) {
+    [System.IO.File]::WriteAllText($flag, "on`n", (New-Object System.Text.UTF8Encoding($false)))
+  }
   $count = @(Get-ChildItem -LiteralPath $Target -Recurse -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notmatch '\\\.git\\' }).Count
   Write-Log "  готово: файлов в проект скопировано — $count" 'Green'
 }
@@ -344,7 +354,7 @@ function Initialize-Git {
 
 # ---------------------------------------------------------------- шаг 4: самопроверка
 function Invoke-SelfCheck {
-  param([string]$Target, [string]$NodeExe)
+  param([string]$Target, [string]$NodeExe, [string]$GitExe)
   if (-not $NodeExe) { Write-Log '  ПРОПУЩЕНО: node нет — протокол не проверен' 'Yellow'; return $false }
 
   Push-Location -LiteralPath $Target
@@ -361,9 +371,18 @@ function Invoke-SelfCheck {
 
     Write-Log '  готово: protocol check — расхождений нет' 'Green'
 
-    # Тесты движка: доказательство, что claim/finish/check работают, а не только «написано».
-    $tests = & $NodeExe '--test' '--test-reporter=tap' 'workflow/tools/protocol.test.mjs' 2>&1 | Out-String
-    $testsCode = $LASTEXITCODE
+    # Тесты движка: доказательство, что claim/finish/check/checkpoint/recovery/plugin работают.
+    # Git-сценарии видят переносной Git, даже если он не в PATH.
+    $prevGitExe = $env:GIT_EXE
+    if (-not [string]::IsNullOrEmpty($GitExe)) { $env:GIT_EXE = $GitExe }
+    try {
+      $tests = & $NodeExe '--test' '--test-reporter=tap' 'workflow/tools/protocol.test.mjs' 2>&1 | Out-String
+      $testsCode = $LASTEXITCODE
+    }
+    finally {
+      if ([string]::IsNullOrEmpty($prevGitExe)) { Remove-Item Env:GIT_EXE -ErrorAction SilentlyContinue }
+      else { $env:GIT_EXE = $prevGitExe }
+    }
     $pass = if ($tests -match '# pass (\d+)') { $Matches[1] } else { '?' }
     $fail = if ($tests -match '# fail (\d+)') { $Matches[1] } else { '?' }
     if ($testsCode -ne 0) { Write-Log "  внимание: тесты движка не прошли (pass $pass, fail $fail)" 'Yellow'; return $false }
@@ -386,7 +405,11 @@ function Show-Report {
   Write-Log '   2. первый чат агент начнёт с чек-ина: «(protocol✔) STATUS прочитан…»'
   Write-Log '   3. спросить состояние:  node workflow/tools/protocol.mjs next'
   Write-Log '   4. первая задача:       node workflow/tools/protocol.mjs claim 1'
-  Write-Log '   5. тесты движка:        node --test'
+  Write-Log '   5. незавершённая задача: node workflow/tools/protocol.mjs recover 1 --details'
+  Write-Log '      решения: --continue (продолжить), --leave (отложить),'
+  Write-Log '               --cancel (отменить), --complete-early (завершить как есть)'
+  Write-Log '      плагин OpenCode показывает banner, но не продолжает задачу без решения'
+  Write-Log '   6. тесты движка:        node --test'
   if (-not $Checked) { Write-Log '  (протокол не проверен: нет Node.js >= 20 — поставьте и запустите check вручную)' 'Yellow' }
   if (-not $HasGit) { Write-Log '  (git нет: истории коммитов тоже нет — поставьте Git и выполните git init в папке проекта)' 'Yellow' }
 }
@@ -451,7 +474,7 @@ try {
   }
   if ($From -le 4) {
     Write-Log '[4/4] самопроверка: check + тесты движка…' 'Cyan'
-    $checked = Invoke-SelfCheck -Target $Target -NodeExe $nodeExe
+    $checked = Invoke-SelfCheck -Target $Target -NodeExe $nodeExe -GitExe $gitExe
   }
 }
 catch { Fail $_.Exception.Message }

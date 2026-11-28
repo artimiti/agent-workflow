@@ -19,7 +19,7 @@ import { spawn, spawnSync } from "node:child_process"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync, cpSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import { fileURLToPath } from "node:url"
+import { fileURLToPath, pathToFileURL } from "node:url"
 import * as P from "./protocol.mjs"
 
 const TASKS = `# TASKS — реестр задач
@@ -742,4 +742,544 @@ test("checkpoint: путь с пробелом и кириллицей сохр�
   const row = cp.git.files.find((f) => f.p === p)
   assert.ok(row, JSON.stringify(cp.git.files))
   assert.equal(row.i.length, 16, "i должен быть из git ls-files для пути с пробелом")
+})
+
+/* ============================================================ Stage 2: recovery */
+
+const recoveryNames = (dir) => {
+  const d = path.join(dir, "workflow/recovery")
+  return existsSync(d) ? readdirSync(d).filter((f) => f.endsWith(".json")) : []
+}
+const recoveryFile = (dir, n) => JSON.parse(read(dir, `workflow/recovery/${n}.json`))
+const protocolState = (dir) => [read(dir, "workflow/TASKS.md"), read(dir, "workflow/state.json"), read(dir, "workflow/LOG.md")]
+const pointId = (dir, n) => readPoint(dir, n).id
+
+function cancelReady(dir) {
+  writeFileSync(path.join(dir, "src/app.js"), "one\n")
+  gitRun(dir, ["add", "src/app.js"])
+  gitRun(dir, ["commit", "-qm", "app"])
+  const cp = run(dir, "checkpoint", "1", "--next", "шаг")
+  assert.equal(cp.code, 0, cp.text)
+}
+
+test("recover --details: обычная задача без точки — состояние none, только чтение", (t) => {
+  const dir = fixture(t)
+  const before = protocolState(dir)
+  const res = run(dir, "recover", "1", "--details")
+  assert.equal(res.code, 0, res.text)
+  assert.match(res.text, /Состояние: none/)
+  assert.match(res.text, /Контрольной точки нет/)
+  assert.deepEqual(protocolState(dir), before)
+  assert.deepEqual(recoveryNames(dir), [])
+})
+
+test("recover --details: только сохранённый checked, Git-дрейф и LOG; без записи и тестов", (t) => {
+  const dir = gitFixture(t)
+  if (!dir) return
+  const cp = run(dir, "checkpoint", "1", "--next", "дописать", "--checked", "node --test: 44/44", "--done", "часть", "--problem", "проблема")
+  assert.equal(cp.code, 0, cp.text)
+  writeFileSync(path.join(dir, "src/app.js"), "x\n")
+  const before = protocolState(dir)
+  const res = run(dir, "recover", "1", "--details")
+  assert.equal(res.code, 0, res.text)
+  assert.match(res.text, /Состояние: needs_decision/)
+  assert.match(res.text, /node --test: 44\/44/, "показываем сохранённый checked")
+  assert.match(res.text, /- done: часть/)
+  assert.match(res.text, /- проблема: проблема/)
+  assert.match(res.text, /GIT-ДРЕЙФ/)
+  assert.match(res.text, /src\/app\.js/)
+  assert.match(res.text, /ПОСЛЕДНЯЯ ЗАПИСЬ LOG/)
+  assert.doesNotMatch(res.text, /Запускаю тесты|node --test$/, "тесты не запускаются и их логи не читаются")
+  assert.deepEqual(protocolState(dir), before)
+  assert.deepEqual(recoveryNames(dir), [])
+})
+
+test("recover --details: битая точка — fail-closed, работа заблокирована", (t) => {
+  const dir = gitFixture(t)
+  if (!dir) return
+  mkdirSync(path.join(dir, "workflow/checkpoints/1"), { recursive: true })
+  write(dir, "workflow/checkpoints/1/20260101T000000000-deadbeef.json", "{")
+  const details = run(dir, "recover", "1", "--details")
+  assert.equal(details.code, 0, details.text)
+  assert.match(details.text, /Битых контрольных точек: 1/)
+  assert.match(details.text, /Состояние: needs_decision/)
+  const claim = run(dir, "claim", "1", "--as", "art")
+  assert.equal(claim.code, 2, claim.text)
+})
+
+test("open/next/context: ТРЕБУЕТСЯ РЕШЕНИЕ и никаких авто-действий", (t) => {
+  const dir = gitFixture(t)
+  if (!dir) return
+  assert.equal(run(dir, "checkpoint", "1", "--next", "шаг").code, 0)
+  const before = protocolState(dir)
+  const open = run(dir, "open")
+  assert.match(open.text, /ТРЕБУЕТСЯ РЕШЕНИЕ/)
+  assert.match(open.text, /recover 1 --details/)
+  const next = run(dir, "next")
+  assert.match(next.text, /ТРЕБУЕТСЯ РЕШЕНИЕ/)
+  assert.doesNotMatch(next.text, /СЛЕДУЮЩИЙ ШАГ/)
+  const ctx = run(dir, "context")
+  assert.match(ctx.text, /ТРЕБУЕТСЯ РЕШЕНИЕ/)
+  assert.deepEqual(protocolState(dir), before)
+  assert.equal(existsSync(path.join(dir, "workflow/claims/1.json")), false)
+  assert.deepEqual(recoveryNames(dir), [])
+})
+
+test("точка без решения: claim и finish отклонены, TASKS не тронут", (t) => {
+  const dir = gitFixture(t)
+  if (!dir) return
+  assert.equal(run(dir, "checkpoint", "1", "--next", "шаг").code, 0)
+  const before = protocolState(dir)
+  const claim = run(dir, "claim", "1", "--as", "art")
+  assert.equal(claim.code, 2, claim.text)
+  assert.match(claim.text, /ТРЕБУЕТСЯ РЕШЕНИЕ/)
+  const finish = run(dir, "finish", "1")
+  assert.equal(finish.code, 2, finish.text)
+  assert.deepEqual(protocolState(dir), before)
+  assert.equal(existsSync(path.join(dir, "workflow/claims/1.json")), false)
+})
+
+test("continue: consumed + claim в одной команде; повтор отклонён, active на диске нет", (t) => {
+  const dir = gitFixture(t)
+  if (!dir) return
+  assert.equal(run(dir, "checkpoint", "1", "--next", "шаг").code, 0)
+  const id = pointId(dir, 1)
+  const res = run(dir, "recover", "1", "--continue", "--as", "art")
+  assert.equal(res.code, 0, res.text)
+  const rec = recoveryFile(dir, 1)
+  assert.equal(rec.schema, 1)
+  assert.equal(rec.action, "continue")
+  assert.equal(rec.status, "consumed", "активного разрешения на диске быть не должно")
+  assert.equal(rec.checkpointId, id)
+  assert.equal(rec.decidedAt.length > 0, true)
+  assert.equal(JSON.parse(read(dir, "workflow/claims/1.json")).owner, "art")
+  assert.equal(taskRow(dir, 1).statusWord, "В РАБОТЕ")
+  const again = run(dir, "recover", "1", "--continue")
+  assert.equal(again.code, 2, again.text)
+  assert.equal(recoveryFile(dir, 1).status, "consumed")
+})
+
+test("старый continue после смены точки не разблокирует claim/finish", async (t) => {
+  const dir = gitFixture(t)
+  if (!dir) return
+  assert.equal(run(dir, "checkpoint", "1", "--next", "до прерывания").code, 0)
+  assert.equal(run(dir, "recover", "1", "--continue", "--as", "art").code, 0)
+  assert.equal(run(dir, "checkpoint", "1", "--next", "после прерывания").code, 0)
+  const before = protocolState(dir)
+  const finish = await runProcess(dir, ["finish", "1"])
+  assert.equal(finish.code, 2, finish.text)
+  const claim = await runProcess(dir, ["claim", "1", "--as", "bob"])
+  assert.equal(claim.code, 2, claim.text)
+  assert.deepEqual(protocolState(dir), before)
+})
+
+test("истёкший claim TTL 3 ч не блокирует новое разрешение", (t) => {
+  const dir = gitFixture(t)
+  if (!dir) return
+  assert.equal(run(dir, "checkpoint", "1", "--next", "шаг").code, 0)
+  assert.equal(run(dir, "recover", "1", "--continue", "--as", "art").code, 0)
+  const past = new Date(Date.now() - P.CLAIM_TTL_MS - 60_000).toISOString()
+  write(dir, "workflow/claims/1.json", JSON.stringify({ task: 1, owner: "art", takenAt: past, expiresAt: past }) + "\n")
+  const finish = run(dir, "finish", "1")
+  assert.equal(finish.code, 2, finish.text, "истёкший claim не является основанием для finish")
+  const again = run(dir, "recover", "1", "--continue", "--as", "bob")
+  assert.equal(again.code, 0, again.text)
+  assert.equal(JSON.parse(read(dir, "workflow/claims/1.json")).owner, "bob")
+})
+
+test("leave: постоянное решение, TASKS/state/checkpoint не меняются, работа заблокирована", async (t) => {
+  const dir = gitFixture(t)
+  if (!dir) return
+  assert.equal(run(dir, "checkpoint", "1", "--next", "шаг").code, 0)
+  const point = readFileSync(path.join(dir, "workflow/checkpoints/1", pointFiles(dir, 1)[0]), "utf8")
+  const before = protocolState(dir)
+  const res = run(dir, "recover", "1", "--leave")
+  assert.equal(res.code, 0, res.text)
+  const rec = recoveryFile(dir, 1)
+  assert.equal(rec.action, "leave")
+  assert.equal(rec.status, "active")
+  assert.deepEqual(protocolState(dir), before)
+  assert.equal(readFileSync(path.join(dir, "workflow/checkpoints/1", pointFiles(dir, 1)[0]), "utf8"), point)
+  const claim = await runProcess(dir, ["claim", "1", "--as", "bob"])
+  assert.equal(claim.code, 2, claim.text)
+  assert.match(claim.text, /отложена/)
+  const finish = await runProcess(dir, ["finish", "1"])
+  assert.equal(finish.code, 2, finish.text)
+  const open = run(dir, "open")
+  assert.match(open.text, /ОТЛОЖЕНА/)
+  const cont = run(dir, "recover", "1", "--continue", "--as", "art")
+  assert.equal(cont.code, 0, cont.text, "явное continue снимает leave")
+  assert.equal(recoveryFile(dir, 1).action, "continue")
+})
+
+test("повреждённое решение recovery — fail-closed и видно в check", (t) => {
+  const dir = gitFixture(t)
+  if (!dir) return
+  mkdirSync(path.join(dir, "workflow/recovery"), { recursive: true })
+  write(dir, "workflow/recovery/1.json", "{")
+  const claim = run(dir, "claim", "1", "--as", "art")
+  assert.equal(claim.code, 2, claim.text)
+  const details = run(dir, "recover", "1", "--details")
+  assert.match(details.text, /решение повреждено/)
+  const check = run(dir, "check")
+  assert.equal(check.code, 1, check.text)
+  assert.match(check.text, /повреждённых 1/)
+})
+
+test("cancel: план read-only, --apply восстанавливает только tracked", (t) => {
+  const dir = gitFixture(t)
+  if (!dir) return
+  cancelReady(dir)
+  writeFileSync(path.join(dir, "src/app.js"), "two\n")
+  const before = protocolState(dir)
+  const plan = run(dir, "recover", "1", "--cancel")
+  assert.equal(plan.code, 0, plan.text)
+  assert.match(plan.text, /SAFE/)
+  assert.match(plan.text, /src\/app\.js/)
+  assert.equal(read(dir, "src/app.js"), "two\n", "план ничего не меняет")
+  const applied = run(dir, "recover", "1", "--cancel", "--apply")
+  assert.equal(applied.code, 0, applied.text)
+  assert.equal(read(dir, "src/app.js").replace(/\r\n/g, "\n"), "one\n")
+  assert.deepEqual(protocolState(dir), before)
+  assert.equal(recoveryFile(dir, 1).action, "cancel")
+  assert.equal(recoveryFile(dir, 1).status, "applied")
+})
+
+test("cancel: HEAD изменился — refused, ноль изменений", (t) => {
+  const dir = gitFixture(t)
+  if (!dir) return
+  cancelReady(dir)
+  writeFileSync(path.join(dir, "src/app.js"), "two\n")
+  gitRun(dir, ["add", "src/app.js"])
+  gitRun(dir, ["commit", "-qm", "other"])
+  const before = protocolState(dir)
+  const res = run(dir, "recover", "1", "--cancel", "--apply")
+  assert.equal(res.code, 3, res.text)
+  assert.match(res.text, /HEAD или ветка изменились/)
+  assert.equal(read(dir, "src/app.js"), "two\n")
+  assert.deepEqual(protocolState(dir), before)
+  assert.deepEqual(recoveryNames(dir), [])
+})
+
+test("cancel: staged affected — refused", (t) => {
+  const dir = gitFixture(t)
+  if (!dir) return
+  cancelReady(dir)
+  writeFileSync(path.join(dir, "src/app.js"), "two\n")
+  gitRun(dir, ["add", "src/app.js"])
+  const res = run(dir, "recover", "1", "--cancel", "--apply")
+  assert.equal(res.code, 3, res.text)
+  assert.match(res.text, /staged в checkpoint/)
+  assert.equal(read(dir, "src/app.js"), "two\n")
+})
+
+test("cancel: untracked требует точный путь, glob и частичное подтверждение — refused", (t) => {
+  const dir = gitFixture(t)
+  if (!dir) return
+  cancelReady(dir)
+  writeFileSync(path.join(dir, "src/a.txt"), "a\n")
+  writeFileSync(path.join(dir, "src/b.txt"), "b\n")
+  const plan = run(dir, "recover", "1", "--cancel")
+  assert.equal(plan.code, 0, plan.text)
+  assert.match(plan.text, /--confirm-untracked "src\/a\.txt"/)
+  assert.match(plan.text, /--confirm-untracked "src\/b\.txt"/)
+  const none = run(dir, "recover", "1", "--cancel", "--apply")
+  assert.equal(none.code, 3, none.text)
+  const partial = run(dir, "recover", "1", "--cancel", "--apply", "--confirm-untracked", "src/a.txt")
+  assert.equal(partial.code, 3, partial.text)
+  const glob = run(dir, "recover", "1", "--cancel", "--apply", "--confirm-untracked", "src/*")
+  assert.equal(glob.code, 3, glob.text)
+  assert.equal(existsSync(path.join(dir, "src/a.txt")), true)
+  assert.equal(existsSync(path.join(dir, "src/b.txt")), true)
+  const both = run(
+    dir,
+    "recover", "1", "--cancel", "--apply",
+    "--confirm-untracked", "src/a.txt",
+    "--confirm-untracked", "src/b.txt",
+  )
+  assert.equal(both.code, 0, both.text)
+  assert.equal(existsSync(path.join(dir, "src/a.txt")), false)
+  assert.equal(existsSync(path.join(dir, "src/b.txt")), false)
+})
+
+test("cancel: файл изменился после плана — refused, recheck перед удалением", (t) => {
+  const dir = gitFixture(t)
+  if (!dir) return
+  cancelReady(dir)
+  writeFileSync(path.join(dir, "src/new.txt"), "u1\n")
+  const plan = P.cancelPlan(dir, 1, ["src/new.txt"])
+  assert.equal(plan.ok, true, plan.reasons.join("; "))
+  writeFileSync(path.join(dir, "src/new.txt"), "u2\n")
+  const res = P.applyCancel(dir, 1, plan, { confirm: ["src/new.txt"] })
+  assert.equal(res.code, 3, res.text)
+  assert.match(res.text, /изменились после плана/)
+  assert.equal(read(dir, "src/new.txt"), "u2\n")
+  assert.deepEqual(recoveryNames(dir), [])
+})
+
+/* ============================================================ Stage 3: plugin */
+
+const PLUGIN = path.resolve(path.dirname(ENGINE), "..", "..", ".opencode", "plugins", "protocol", "index.js")
+
+function pluginFixture(t, { enabled = true } = {}) {
+  const dir = gitFixture(t)
+  if (!dir) return null
+  mkdirSync(path.join(dir, "workflow/tools"), { recursive: true })
+  cpSync(ENGINE, path.join(dir, "workflow/tools/protocol.mjs"))
+  if (enabled) writeFileSync(path.join(dir, "workflow/PROTOCOL-ON"), "on\n")
+  return dir
+}
+
+/** Минимальная имитация OpenCode: только реально используемые плагином хуки. */
+async function pluginSetup(dir, { noContext = false } = {}) {
+  const mod = await import(pathToFileURL(PLUGIN).href)
+  const hooks = { context: [], prompt: [], "execute.before": [], evaluate: [] }
+  const make = (name) => (fn) => {
+    hooks[name].push(fn)
+    return { dispose: async () => {} }
+  }
+  const ctx = {
+    location: { directory: dir },
+    session: {
+      hook: (name, fn) => {
+        if (noContext && name === "context") throw new Error("хук context недоступен")
+        return make(name)(fn)
+      },
+      context: async () => [],
+    },
+    tool: { hook: make("execute.before") },
+    permission: { hook: make("evaluate") },
+  }
+  const dispose = await mod.default.setup(ctx)
+  return { hooks, dispose }
+}
+
+const hasBanner = (text) => /ТРЕБУЕТСЯ РЕШЕНИЕ|ЗАДАЧА ОТЛОЖЕНА/.test(String(text || ""))
+
+test("plugin: новый чат видит banner; агент не продолжает задачу без решения", async (t) => {
+  const dir = pluginFixture(t)
+  if (!dir) return
+  assert.equal(run(dir, "checkpoint", "1", "--next", "шаг").code, 0)
+  const before = protocolState(dir)
+
+  const first = await pluginSetup(dir)
+  const system = []
+  assert.equal(first.hooks.context.length, 1, "session.context должен быть зарегистрирован")
+  first.hooks.context[0]({ sessionID: "s1", system })
+  assert.ok(
+    system.some((s) => hasBanner(s.text) && /recover 1 --details/.test(s.text)),
+    JSON.stringify(system),
+  )
+  const prompt = { sessionID: "s1", prompt: { text: "привет" } }
+  first.hooks.prompt[0](prompt)
+  assert.match(prompt.prompt.text, /НЕ начинай без явного решения/)
+  assert.match(prompt.prompt.text, /recover N --details/)
+  assert.doesNotMatch(prompt.prompt.text, /ТРЕБУЕТСЯ РЕШЕНИЕ/, "banner из context не дублируется")
+  await first.dispose()
+
+  assert.deepEqual(protocolState(dir), before)
+  assert.equal(existsSync(path.join(dir, "workflow/claims/1.json")), false)
+  assert.deepEqual(recoveryNames(dir), [])
+
+  // Новый запуск OpenCode: banner снова виден, решение по-прежнему не принято.
+  const second = await pluginSetup(dir)
+  const system2 = []
+  second.hooks.context[0]({ sessionID: "s2", system: system2 })
+  assert.ok(system2.some((s) => hasBanner(s.text)), JSON.stringify(system2))
+  await second.dispose()
+})
+
+test("plugin: без хука context banner приходит в prompt (degrade to CLI-only)", async (t) => {
+  const dir = pluginFixture(t)
+  if (!dir) return
+  assert.equal(run(dir, "checkpoint", "1", "--next", "шаг").code, 0)
+  const { hooks, dispose } = await pluginSetup(dir, { noContext: true })
+  assert.equal(hooks.context.length, 0)
+  assert.equal(hooks.prompt.length, 1)
+  const prompt = { sessionID: "s1", prompt: { text: "привет" } }
+  hooks.prompt[0](prompt)
+  assert.match(prompt.prompt.text, /ТРЕБУЕТСЯ РЕШЕНИЕ: задача №1 — recover 1 --details/)
+  assert.equal(existsSync(path.join(dir, "workflow/claims/1.json")), false)
+  await dispose()
+})
+
+test("plugin: нет незавершённой задачи — banner отсутствует", async (t) => {
+  const dir = pluginFixture(t)
+  if (!dir) return
+  const { hooks, dispose } = await pluginSetup(dir)
+  const system = []
+  hooks.context[0]({ sessionID: "s1", system })
+  assert.equal(system.some((s) => hasBanner(s.text)), false, JSON.stringify(system))
+  const prompt = { sessionID: "s1", prompt: { text: "привет" } }
+  hooks.prompt[0](prompt)
+  assert.equal(hasBanner(prompt.prompt.text), false)
+  await dispose()
+})
+
+test("plugin: leave — banner «ЗАДАЧА ОТЛОЖЕНА» без продолжения", async (t) => {
+  const dir = pluginFixture(t)
+  if (!dir) return
+  assert.equal(run(dir, "checkpoint", "1", "--next", "шаг").code, 0)
+  assert.equal(run(dir, "recover", "1", "--leave").code, 0)
+  const { hooks, dispose } = await pluginSetup(dir)
+  const system = []
+  hooks.context[0]({ sessionID: "s1", system })
+  assert.ok(system.some((s) => /ЗАДАЧА ОТЛОЖЕНА: №1 — recover 1 --details/.test(s.text)), JSON.stringify(system))
+  assert.equal(existsSync(path.join(dir, "workflow/claims/1.json")), false)
+  await dispose()
+})
+
+test("plugin: kill-switch выключен — banner и напоминания не вливаются", async (t) => {
+  const dir = pluginFixture(t, { enabled: false })
+  if (!dir) return
+  assert.equal(run(dir, "checkpoint", "1", "--next", "шаг").code, 0)
+  const { hooks, dispose } = await pluginSetup(dir)
+  const system = []
+  hooks.context[0]({ sessionID: "s1", system })
+  assert.deepEqual(system, [])
+  const prompt = { sessionID: "s1", prompt: { text: "привет" } }
+  hooks.prompt[0](prompt)
+  assert.equal(prompt.prompt.text, "привет")
+  await dispose()
+})
+
+test("plugin: не запускает shell/процессы и не использует shell.env", () => {
+  const src = readFileSync(PLUGIN, "utf8")
+  assert.doesNotMatch(src, /child_process|execFileSync|\bspawn\s*\(|shell\.env|protocol\.mjs["']?\s+(claim|finish|recover)\b/)
+})
+
+/* ================================================ completed_early (решение 5) */
+
+test("complete-early: отдельный статус, сохранение done/left, LOG, исключение из незавершённых", (t) => {
+  const dir = gitFixture(t)
+  if (!dir) return
+  writeFileSync(path.join(dir, "src/app.js"), "грязные изменения сохраняем\n")
+  const cp = run(dir, "checkpoint", "1", "--next", "доделать тесты", "--done", "часть A", "--left", "часть B", "--problem", "блокер")
+  assert.equal(cp.code, 0, cp.text)
+  const cpId = pointId(dir, 1)
+
+  const res = run(dir, "recover", "1", "--complete-early")
+  assert.equal(res.code, 0, res.text)
+  assert.match(res.text, /completed_early/)
+
+  const row = taskRow(dir, 1)
+  assert.equal(row.statusWord, P.TASK_STATUS_EARLY)
+  assert.match(row.statusText, /completed_early/)
+  assert.doesNotMatch(row.statusText, /ГОТОВА/, "не фиктивное выполнение")
+
+  const st = stateOf(dir)
+  assert.equal(st.plans.demo.steps[0].status, "completed_early")
+  assert.notEqual(st.plans.demo.steps[0].status, "done")
+  assert.equal(st.next.kind, "decision")
+  assert.equal(st.next.task, null)
+
+  const rec = recoveryFile(dir, 1)
+  assert.equal(rec.action, "completed_early")
+  assert.equal(rec.status, "applied")
+  assert.equal(rec.checkpointId, cpId)
+  assert.equal(rec.completedEarly.done, "часть A")
+  assert.equal(rec.completedEarly.left, "часть B")
+  assert.equal(rec.completedEarly.next, "доделать тесты")
+
+  const top = P.parseLog(read(dir, "workflow/LOG.md"))[0]
+  assert.match(top.title, /завершена досрочно \(completed_early\)/)
+  assert.match(top.body, /Решение пользователя/)
+  assert.match(top.body, /часть A/)
+  assert.match(top.body, /часть B/)
+  assert.match(top.body, /не ГОТОВА/, "в LOG прямо указано: не отметка о выполнении")
+  assert.doesNotMatch(top.body, /Статус: ГОТОВА/, "в LOG нет фиктивной отметки о выполнении")
+
+  assert.equal(read(dir, "src/app.js"), "грязные изменения сохраняем\n", "изменения не откачены")
+  assert.equal(pointFiles(dir, 1).length, 1, "checkpoint остался")
+  assert.equal(existsSync(path.join(dir, "workflow/claims/1.json")), false)
+
+  const open = run(dir, "open")
+  assert.doesNotMatch(open.text, /№1 · Первая задача/)
+  const next = run(dir, "next")
+  assert.doesNotMatch(next.text, /№1 · Первая задача/)
+  const ctx = run(dir, "context")
+  assert.doesNotMatch(ctx.text, /№1 · Первая задача/)
+  const cps = run(dir, "checkpoint")
+  assert.match(cps.text, /нет/, "задача не в списке точек открытых задач")
+
+  assert.equal(run(dir, "claim", "1", "--as", "art").code, 1)
+  assert.equal(run(dir, "finish", "1").code, 1)
+  assert.equal(run(dir, "checkpoint", "1", "--next", "x").code, 1)
+  assert.equal(run(dir, "recover", "1", "--continue").code, 1)
+  const details = run(dir, "recover", "1", "--details")
+  assert.equal(details.code, 0, details.text)
+  assert.match(details.text, /completed_early \/ applied/)
+
+  // STATUS обновлён до сегодняшней даты: проверяем только структурные расхождения.
+  write(dir, "workflow/STATUS.md", read(dir, "workflow/STATUS.md").replace("16.11.2026", P.fmtDay(new Date())))
+  const check = run(dir, "check")
+  assert.equal(check.code, 0, check.text)
+  assert.doesNotMatch(check.text, /шаг A открыт|next ссылается/)
+})
+
+test("complete-early: повтор не портит TASKS/LOG/state/recovery", async (t) => {
+  const dir = gitFixture(t)
+  if (!dir) return
+  assert.equal(run(dir, "checkpoint", "1", "--next", "шаг", "--left", "осталось").code, 0)
+  assert.equal(run(dir, "recover", "1", "--complete-early").code, 0)
+  const before = [
+    read(dir, "workflow/TASKS.md"),
+    read(dir, "workflow/LOG.md"),
+    read(dir, "workflow/state.json"),
+    read(dir, "workflow/recovery/1.json"),
+  ]
+  const again = run(dir, "recover", "1", "--complete-early")
+  assert.equal(again.code, 0, again.text)
+  assert.match(again.text, /уже завершена досрочно/)
+  const fresh = await runProcess(dir, ["recover", "1", "--complete-early"])
+  assert.equal(fresh.code, 0, fresh.text)
+  assert.deepEqual(
+    [
+      read(dir, "workflow/TASKS.md"),
+      read(dir, "workflow/LOG.md"),
+      read(dir, "workflow/state.json"),
+      read(dir, "workflow/recovery/1.json"),
+    ],
+    before,
+  )
+})
+
+test("complete-early: без контрольной точки работает и не выдумывает done/left", (t) => {
+  const dir = gitFixture(t)
+  if (!dir) return
+  const res = run(dir, "recover", "1", "--complete-early")
+  assert.equal(res.code, 0, res.text)
+  const rec = recoveryFile(dir, 1)
+  assert.equal(rec.action, "completed_early")
+  assert.equal(rec.completedEarly.done, "")
+  assert.equal(rec.completedEarly.left, "")
+  assert.equal(rec.completedEarly.point, null)
+  assert.equal(taskRow(dir, 1).statusWord, P.TASK_STATUS_EARLY)
+})
+
+test("complete-early: снимает leave по новому явному решению", (t) => {
+  const dir = gitFixture(t)
+  if (!dir) return
+  assert.equal(run(dir, "checkpoint", "1", "--next", "шаг", "--left", "осталось").code, 0)
+  assert.equal(run(dir, "recover", "1", "--leave").code, 0)
+  assert.equal(recoveryFile(dir, 1).action, "leave")
+  const res = run(dir, "recover", "1", "--complete-early")
+  assert.equal(res.code, 0, res.text)
+  assert.equal(recoveryFile(dir, 1).action, "completed_early")
+  assert.equal(taskRow(dir, 1).statusWord, P.TASK_STATUS_EARLY)
+})
+
+test("plugin: для completed_early banner не показывается", async (t) => {
+  const dir = pluginFixture(t)
+  if (!dir) return
+  assert.equal(run(dir, "checkpoint", "1", "--next", "шаг").code, 0)
+  assert.equal(run(dir, "recover", "1", "--complete-early").code, 0)
+  const { hooks, dispose } = await pluginSetup(dir)
+  const system = []
+  hooks.context[0]({ sessionID: "s1", system })
+  assert.equal(system.some((s) => hasBanner(s.text)), false, JSON.stringify(system))
+  const prompt = { sessionID: "s1", prompt: { text: "привет" } }
+  hooks.prompt[0](prompt)
+  assert.equal(hasBanner(prompt.prompt.text), false)
+  await dispose()
 })
