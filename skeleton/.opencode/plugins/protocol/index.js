@@ -307,6 +307,69 @@ export function workingTaskNumbers(tasksMd) {
     .filter((n) => Number.isInteger(n) && n > 0)
 }
 
+export const CHECKPOINT_REMINDER_MS = 15 * 60 * 1000
+export const CHECKPOINT_SCAN_MS = 60 * 1000
+
+/**
+ * Периодическое напоминание о контрольной точке (§8.2–8.5 плана).
+ * Ничего не создаёт: только текст для agent prompt. Состояние подавления повторов —
+ * отдельное от напоминания про LOG.md (lastRemindedAt).
+ */
+export function checkpointReminder(dir, core, sessionID, remember = {}, now = Date.now()) {
+  if (!core || !sessionID) return ""
+  try {
+    const st = core.loadState(dir)
+    const claims = core.listClaims(dir, now)
+    const own = claims.find((c) => c.session === sessionID || c.owner === sessionID)
+    const task = Number.isInteger(st.next && st.next.task) ? st.next.task : own && own.task
+    if (!Number.isInteger(task) || task < 1) return ""
+
+    const points = core.listTaskCheckpoints(dir, task)
+    const cp = points.valid[0] || null
+    const cpAt = cp ? Date.parse(cp.createdAt) : NaN
+    const claimAt = own ? Date.parse(own.takenAt) : NaN
+    const base = Math.max(
+      Number.isFinite(cpAt) ? cpAt : 0,
+      Number.isFinite(claimAt) ? claimAt : 0,
+      now - CHECKPOINT_REMINDER_MS,
+      remember.lastCheckpointReminderAt || 0,
+    )
+    if (now - base < CHECKPOINT_REMINDER_MS) return ""
+    if (remember.lastCheckpointScanAt && now - remember.lastCheckpointScanAt < CHECKPOINT_SCAN_MS) return ""
+    remember.lastCheckpointScanAt = now
+
+    const current = core.collectSnapshot(dir, cp && cp.git && Array.isArray(cp.git.files) ? cp.git.files.map((f) => f.p) : [])
+    if (!current || !current.available) return "" // без Git — молчим, не выдумываем «нет изменений»
+    const diff = cp
+      ? core.diffSnapshot(cp.git, current)
+      : current.dirtyCount > 0
+        ? { hasChanges: true, noPoint: true, added: [], removed: [], changed: [] }
+        : null
+    if (!diff || !diff.hasChanges) return ""
+
+    const added = (diff.added || []).length
+    const removed = (diff.removed || []).length
+    const changed = (diff.changed || []).length + (diff.stagedChanged || []).length + (diff.restaged || []).length
+    const parts = []
+    if (added) parts.push(`+${added} новых`)
+    if (changed) parts.push(`~${changed} изменён`)
+    if (removed) parts.push(`-${removed} удалён`)
+    if (diff.headMoved) parts.push("HEAD сдвинут")
+    if (diff.branchChanged) parts.push("ветка изменилась")
+    if (!parts.length) parts.push("есть изменения")
+    const mins = Math.max(1, Math.round((now - base) / 60_000))
+    const pointPart = cp ? `последняя точка ${cp.id}` : "контрольной точки нет"
+    remember.lastCheckpointReminderAt = now
+    return (
+      `[protocol] №${task}: прошло ${mins} мин, ${pointPart}, есть изменения (${parts.join(", ")}). ` +
+      `Завершён подэтап — \`node workflow/tools/protocol.mjs checkpoint ${task} --next "…"\`; ` +
+      `прогресса нет — точку не создавай.`
+    )
+  } catch {
+    return "" // плагин не блокирует prompt и не утверждает, что точка создана
+  }
+}
+
 /**
  * Продление захватов: только свой захват с достоверным владельцем и sessionID.
  * Чужие, записи без sessionID и повреждённые — не трогаются.
@@ -449,7 +512,10 @@ export default {
     const stateOf = (sessionID) => {
       let s = state.get(sessionID)
       if (!s) {
-        s = { touches: [], lastTouchAt: 0, lastRemindedAt: 0, claims: new Set() }
+        s = {
+          touches: [], lastTouchAt: 0, lastRemindedAt: 0, claims: new Set(),
+          lastCheckpointScanAt: 0, lastCheckpointReminderAt: 0,
+        }
         state.set(sessionID, s)
       }
       return s
@@ -556,8 +622,11 @@ export default {
           s.touches = []
         }
 
+        // Отдельные условия и подавление повторов — не LOG-напоминание.
+        const checkpointNote = checkpointReminder(dir, core, sessionID, s, now)
+
         if (text.includes("(protocol)")) {
-          if (journalNote) event.prompt.text = text + journalNote
+          event.prompt.text = text + journalNote + (checkpointNote ? "\n\n" + checkpointNote : "")
           return // защита от дублей
         }
 
@@ -582,13 +651,15 @@ export default {
             "; задачи в работе: №<номер из TASKS> «<название>»; беру/отвечаю: <кратко>.\n" +
             "ЭТО ОБЯЗАТЕЛЬНО. Только после этой строки — ответ на запрос пользователя.\n" +
             "Незавершённую задачу НЕ начинай без явного решения пользователя: покажи `recover N --details` и дождись выбора." +
-            journalNote
+            journalNote +
+            (checkpointNote ? "\n\n" + checkpointNote : "")
         } else {
           event.prompt.text =
             text +
             " (protocol) Правила AGENTS.md: правки/сервер — только по «делай»; закончив задачу — LOG + STATUS + TASKS." +
             (transfer ? "\n\n" + transfer : "") +
-            journalNote
+            journalNote +
+            (checkpointNote ? "\n\n" + checkpointNote : "")
         }
       }),
     )

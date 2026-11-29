@@ -1751,6 +1751,126 @@ test("ошибка передачи: без sessionID захват не пере
   await dispose()
 })
 
+function ageCheckpoint(dir, task, ms) {
+  const files = pointFiles(dir, task)
+  assert.equal(files.length, 1)
+  const relPath = `workflow/checkpoints/${task}/${files[0]}`
+  const cp = JSON.parse(read(dir, relPath))
+  cp.createdAt = new Date(Date.now() - ms).toISOString()
+  write(dir, relPath, JSON.stringify(cp, null, 2) + "\n")
+}
+
+test("checkpoint reminder: до интервала и без изменений напоминания нет", (t) => {
+  const dir = gitFixture(t)
+  if (!dir) return
+  assert.equal(run(dir, "checkpoint", "1", "--next", "шаг").code, 0)
+  writeFileSync(path.join(dir, "src/app.js"), "правка\n")
+  return pluginModule().then((mod) => {
+    const early = mod.checkpointReminder(dir, P, "chat-A", {}, Date.now())
+    assert.equal(early, "")
+    const clean = gitFixture(t)
+    if (!clean) return
+    assert.equal(run(clean, "checkpoint", "1", "--next", "шаг").code, 0)
+    ageCheckpoint(clean, 1, 20 * 60_000)
+    assert.equal(mod.checkpointReminder(clean, P, "chat-A", {}, Date.now()), "")
+  })
+})
+
+test("checkpoint reminder: после интервала с изменениями — одно напоминание, точка не создаётся", async (t) => {
+  const dir = gitFixture(t)
+  if (!dir) return
+  assert.equal(run(dir, "checkpoint", "1", "--next", "шаг").code, 0)
+  writeFileSync(path.join(dir, "src/app.js"), "правка\n")
+  ageCheckpoint(dir, 1, 20 * 60_000)
+  const mod = await pluginModule()
+  const remember = {}
+  const now = Date.now()
+  const note = mod.checkpointReminder(dir, P, "chat-A", remember, now)
+  assert.match(note, /№1: прошло \d+ мин/)
+  assert.match(note, /контрольной точки нет|последняя точка/)
+  assert.match(note, /checkpoint 1 --next/)
+  assert.match(note, /прогресса нет — точку не создавай/)
+  assert.equal(pointFiles(dir, 1).length, 1, "плагин не создал checkpoint")
+  // Повторные события и ещё один интервал не дают спама.
+  assert.equal(mod.checkpointReminder(dir, P, "chat-A", remember, now), "")
+  assert.equal(mod.checkpointReminder(dir, P, "chat-A", remember, now + 70_000), "")
+})
+
+test("checkpoint reminder: после создания новой точки интервал отсчитывается заново", async (t) => {
+  const dir = gitFixture(t)
+  if (!dir) return
+  assert.equal(run(dir, "checkpoint", "1", "--next", "шаг").code, 0)
+  writeFileSync(path.join(dir, "src/app.js"), "правка\n")
+  ageCheckpoint(dir, 1, 20 * 60_000)
+  const mod = await pluginModule()
+  const remember = {}
+  const now = Date.now()
+  assert.ok(mod.checkpointReminder(dir, P, "chat-A", remember, now))
+  assert.equal(run(dir, "checkpoint", "1", "--next", "новый шаг").code, 0)
+  assert.equal(pointFiles(dir, 1).length, 2)
+  assert.equal(mod.checkpointReminder(dir, P, "chat-A", remember, now + 10_000), "")
+})
+
+test("checkpoint reminder: новые, изменённые и удалённые файлы видны в отчёте", async (t) => {
+  const dir = gitFixture(t)
+  if (!dir) return
+  writeFileSync(path.join(dir, "src/base.txt"), "one\n")
+  gitRun(dir, ["add", "src/base.txt"])
+  gitRun(dir, ["commit", "-qm", "base"])
+  writeFileSync(path.join(dir, "src/dirty.txt"), "dirty\n")
+  writeFileSync(path.join(dir, "src/gone.txt"), "gone\n")
+  assert.equal(run(dir, "checkpoint", "1", "--next", "шаг").code, 0)
+  writeFileSync(path.join(dir, "src/dirty.txt"), "dirty-2\n")
+  unlinkSync(path.join(dir, "src/gone.txt"))
+  writeFileSync(path.join(dir, "src/new.txt"), "new\n")
+  ageCheckpoint(dir, 1, 20 * 60_000)
+  const mod = await pluginModule()
+  const note = mod.checkpointReminder(dir, P, "chat-A", {}, Date.now())
+  assert.match(note, /\+1 новых/)
+  assert.match(note, /~1 изменён/)
+  assert.match(note, /-1 удалён/)
+})
+
+test("checkpoint reminder: ошибка Git и битая точка не дают ложного сообщения", async (t) => {
+  const dir = gitFixture(t)
+  if (!dir) return
+  assert.equal(run(dir, "checkpoint", "1", "--next", "шаг").code, 0)
+  writeFileSync(path.join(dir, "src/app.js"), "правка\n")
+  ageCheckpoint(dir, 1, 20 * 60_000)
+  const mod = await pluginModule()
+  const prev = process.env.GIT_EXE
+  process.env.GIT_EXE = "__definitely_missing_git__"
+  try {
+    assert.equal(mod.checkpointReminder(dir, P, "chat-A", {}, Date.now()), "")
+  } finally {
+    if (prev === undefined) delete process.env.GIT_EXE
+    else process.env.GIT_EXE = prev
+  }
+  const broken = gitFixture(t)
+  if (!broken) return
+  assert.equal(run(broken, "checkpoint", "1", "--next", "шаг").code, 0)
+  const relPath = `workflow/checkpoints/1/${pointFiles(broken, 1)[0]}`
+  write(broken, relPath, "{")
+  assert.equal(mod.checkpointReminder(broken, P, "chat-A", {}, Date.now()), "")
+})
+
+test("checkpoint reminder и LOG-напоминание работают независимо", async (t) => {
+  const dir = pluginFixture(t)
+  if (!dir) return
+  assert.equal(run(dir, "checkpoint", "1", "--next", "шаг").code, 0)
+  writeFileSync(path.join(dir, "src/app.js"), "правка\n")
+  ageCheckpoint(dir, 1, 20 * 60_000)
+  const old = new Date(Date.now() - 120_000)
+  utimesSync(path.join(dir, "workflow/LOG.md"), old, old)
+  const { hooks, dispose } = await pluginSetup(dir)
+  hooks["execute.before"][0]({ sessionID: "chat-A", tool: "edit", input: { path: "src/app.js" } })
+  const prompt = { sessionID: "chat-A", prompt: { text: "привет" } }
+  hooks.prompt[0](prompt)
+  assert.match(prompt.prompt.text, /\(protocol\) В этой сессии уже правились файлы/)
+  assert.match(prompt.prompt.text, /\[protocol\] №1: прошло \d+ мин/)
+  await dispose()
+})
+
 test("истёкший или потерянный claim после Continue требует нового решения", (t) => {
   const dir = fixture(t)
   assert.equal(run(dir, "recover", "1", "--continue", "--as", "A", "--session", "chat-A").code, 0)
