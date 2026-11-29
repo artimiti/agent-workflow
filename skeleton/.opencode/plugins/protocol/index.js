@@ -28,7 +28,7 @@
  *  STATUS/LOG/TASKS от плагина не зависят.
  */
 
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs"
 import path from "node:path"
 import { pathToFileURL } from "node:url"
 
@@ -218,11 +218,20 @@ const RECOVERY_LIMIT = 3
  * не вызывает recover/claim/finish и не продолжает задачу. Нет ядра — тишина,
  * всё решение остаётся в CLI (degrade to CLI-only).
  */
-export function recoveryNotice(dir, core, now = Date.now()) {
+export function recoveryNotice(dir, core, now = Date.now(), sessionID = null) {
   if (!core || typeof core.detectRecovery !== "function") return ""
   try {
-    const items = core.detectRecovery(dir, now)
-    if (!Array.isArray(items) || !items.length) return ""
+    const items = (core.detectRecovery(dir, now) || []).slice()
+    // Захват предыдущего чата — незавершённая работа, даже если TTL ещё не истёк.
+    for (const task of foreignClaimTasks(dir, sessionID, now)) {
+      const rec = readJson(path.join(dir, "workflow", "recovery", `${task}.json`))
+      if (rec && rec.action === "leave" && rec.status === "active") continue
+      const at = items.findIndex((it) => it.task === task)
+      if (at >= 0) items[at] = { ...items[at], state: "needs_decision" }
+      else items.push({ task, state: "needs_decision" })
+    }
+    items.sort((a, b) => a.task - b.task)
+    if (!items.length) return ""
     const lines = []
     for (const it of items.slice(0, RECOVERY_LIMIT)) {
       if (it.state === "needs_decision") {
@@ -265,6 +274,31 @@ export function userConsent(messages, actionText) {
   return Boolean(key.length) && key.every((w) => said.includes(w))
 }
 
+/** Безопасная для shell подстановка sessionID (обычно это hex/UUID). */
+function shellValue(s) {
+  const v = String(s || "")
+  return /^[A-Za-z0-9_.:-]+$/.test(v) ? v : JSON.stringify(v)
+}
+
+/**
+ * Готовые команды «Продолжить» для захватов предыдущего чата. Плагин только печатает
+ * инструкцию: выполнить её может агент ПОСЛЕ явного выбора пользователя.
+ */
+export function transferInstructions(dir, sessionID, now = Date.now()) {
+  const tasks = foreignClaimTasks(dir, sessionID, now).filter((task) => {
+    const rec = readJson(path.join(dir, "workflow", "recovery", `${task}.json`))
+    return !(rec && rec.action === "leave" && rec.status === "active")
+  })
+  if (!tasks.length) return ""
+  const owner = shellValue(sessionID)
+  const lines = [
+    "[protocol] Если пользователь выберет «Продолжить», выполни (не спрашивая owner/session у пользователя):",
+    ...tasks.map((task) => `node workflow/tools/protocol.mjs recover ${task} --continue --as ${owner} --session ${owner}`),
+    "Только после явного выбора пользователя; до этого задачу не продолжать.",
+  ]
+  return lines.join("\n")
+}
+
 /** Номера задач со статусом «В РАБОТЕ» — источник для продления захвата без памяти плагина. */
 export function workingTaskNumbers(tasksMd) {
   return openTaskRows(tasksMd)
@@ -273,21 +307,50 @@ export function workingTaskNumbers(tasksMd) {
     .filter((n) => Number.isInteger(n) && n > 0)
 }
 
-/** Продление захватов: пока сессия пишет/работает — 3 ч отсчитываются заново. */
-export function refreshClaims(dir, tasks, sessionID, now = Date.now()) {
+/**
+ * Продление захватов: только свой захват с достоверным владельцем и sessionID.
+ * Чужие, записи без sessionID и повреждённые — не трогаются.
+ */
+export function refreshClaims(dir, tasks, sessionID, now = Date.now(), core = null) {
   for (const task of tasks) {
     const p = path.join(dir, "workflow", "claims", `${task}.json`)
     const info = readJson(p)
-    if (!info || !Number.isInteger(info.task)) continue
+    if (!info || !Number.isInteger(info.task) || info.task !== task) continue
+    if (!info.owner || typeof info.owner !== "string") continue
+    if (!info.session || typeof info.session !== "string" || info.session !== sessionID) continue
+    const exp = Date.parse(info.expiresAt)
+    const hb = Date.parse(info.heartbeatAt || info.takenAt)
+    if (!Number.isFinite(exp) || exp <= now || !Number.isFinite(hb)) continue
+    if (core && typeof core.refreshOwnedClaim === "function") {
+      core.refreshOwnedClaim(dir, task, info.owner, sessionID, now)
+      continue
+    }
     try {
-      info.heartbeatAt = new Date(now).toISOString()
-      info.expiresAt = new Date(now + CLAIM_TTL_MS).toISOString()
-      if (!info.session && sessionID) info.session = sessionID
-      writeFileSync(p, JSON.stringify(info, null, 2) + "\n", "utf8")
+      const next = { ...info, heartbeatAt: new Date(now).toISOString(), expiresAt: new Date(now + CLAIM_TTL_MS).toISOString() }
+      const tmp = `${p}.${process.pid}.${now}.tmp`
+      writeFileSync(tmp, JSON.stringify(next, null, 2) + "\n", "utf8")
+      renameSync(tmp, p)
     } catch {
       // захват — вспомогательный: не смогли продлить, истечёт сам
     }
   }
+}
+
+/** Задачи с активным захватом другого чата (или без достоверного sessionID). */
+export function foreignClaimTasks(dir, sessionID, now = Date.now()) {
+  const d = path.join(dir, "workflow", "claims")
+  if (!existsSync(d) || !sessionID) return []
+  const out = new Set()
+  for (const file of readdirSync(d)) {
+    if (!file.endsWith(".json")) continue
+    const info = readJson(path.join(d, file))
+    if (!info || !Number.isInteger(info.task)) continue
+    const exp = Date.parse(info.expiresAt)
+    if (!Number.isFinite(exp) || exp <= now) continue
+    if (info.session && info.session === sessionID) continue
+    out.add(info.task)
+  }
+  return [...out].sort((a, b) => a - b)
 }
 
 /** Правила — коротко. Полные файлы в контекст не вливаются (см. workflow/CONTEXT.md). */
@@ -299,7 +362,8 @@ export const BRIEF_RULES =
   "начни строкой «(protocol✔) STATUS прочитан — <дата>, задачи в работе: №…, беру/отвечаю: …»; " +
   "6) состояние проекта (что дальше / что не доделано / шаг плана) — командой " +
   "`node workflow/tools/protocol.mjs next|open|step|claim|finish|recover|check`, а не по памяти; полные TASKS/LOG читай файлами. " +
-  "7) незавершённую задачу не продолжай без явного решения пользователя: покажи `recover N --details` и дождись выбора."
+  "7) незавершённую задачу не продолжай без явного решения пользователя: покажи `recover N --details` и дождись выбора; " +
+  "при выборе «Продолжить» выполни готовую команду из подсказки плагина — owner и sessionID уже подставлены, спрашивать их у пользователя не нужно."
 
 /** Полный бриф для первого запроса сессии (фолбэк, если нет workflow/CONTEXT.md и ядра). */
 export function buildBrief({ status, tasks, log, sessions = "", claims = "" }) {
@@ -444,7 +508,7 @@ export default {
             }
             event.system.push({ type: "text", text })
             // Stage 3: banner о незавершённой задаче — только текст, никаких действий.
-            const notice = recoveryNotice(dir, core)
+            const notice = recoveryNotice(dir, core, Date.now(), event.sessionID)
             if (notice) {
               event.system.push({ type: "text", text: notice })
               notified.add(event.sessionID)
@@ -471,7 +535,9 @@ export default {
 
         // Продлеваем захваты задач «В РАБОТЕ» по файлам, а не по памяти плагина:
         // после перезапуска OpenCode внутренний список сессии пуст.
-        refreshClaims(dir, workingTaskNumbers(readText(path.join(dir, "workflow", "TASKS.md"))), sessionID)
+        refreshClaims(dir, workingTaskNumbers(readText(path.join(dir, "workflow", "TASKS.md"))), sessionID, Date.now(), core)
+        // Готовые команды для «Продолжить» — агент подставляет текущие owner/session сам.
+        const transfer = transferInstructions(dir, sessionID, Date.now())
 
         // Контроль журнала: были правки файлов, а LOG.md не обновлён после них
         const logMtime = mtimeMs(path.join(dir, "workflow", "LOG.md"))
@@ -504,11 +570,12 @@ export default {
             if (m) stamp = m[0].trim()
           } catch {}
           // Если контекст недоступен, banner всё равно покажется в первом prompt.
-          const notice = notified.has(sessionID) ? "" : recoveryNotice(dir, core)
+          const notice = notified.has(sessionID) ? "" : recoveryNotice(dir, core, Date.now(), sessionID)
           if (notice) notified.add(sessionID)
           event.prompt.text =
             text +
             (notice ? "\n\n" + notice : "") +
+            (transfer ? "\n\n" + transfer : "") +
             "\n\n(protocol) ВНИМАНИЕ: первый запрос сессии. НАЧНИ ОТВЕТ с чек-ина — ПЕРВОЙ строкой, до всего остального, строго в формате:\n" +
             "(protocol✔) STATUS прочитан — " +
             stamp +
@@ -520,6 +587,7 @@ export default {
           event.prompt.text =
             text +
             " (protocol) Правила AGENTS.md: правки/сервер — только по «делай»; закончив задачу — LOG + STATUS + TASKS." +
+            (transfer ? "\n\n" + transfer : "") +
             journalNote
         }
       }),
@@ -543,7 +611,7 @@ export default {
         }
 
         // Длительная автономная работа без новых сообщений тоже продлевает захват.
-        refreshClaims(dir, workingTaskNumbers(readText(path.join(dir, "workflow", "TASKS.md"))), sessionID)
+        refreshClaims(dir, workingTaskNumbers(readText(path.join(dir, "workflow", "TASKS.md"))), sessionID, Date.now(), core)
 
         const target = touchedTarget(event.tool, event.input)
         if (!target || PROTOCOL_FILES.test(target)) return

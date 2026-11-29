@@ -1022,6 +1022,11 @@ test("cancel: файл изменился после плана — refused, rec
 /* ============================================================ Stage 3: plugin */
 
 const PLUGIN = path.resolve(path.dirname(ENGINE), "..", "..", ".opencode", "plugins", "protocol", "index.js")
+const pluginModule = () => import(pathToFileURL(PLUGIN).href)
+
+function addTask(dir, n, title) {
+  write(dir, "workflow/TASKS.md", read(dir, "workflow/TASKS.md").trimEnd() + `\n| ${n} | ${title} | СВОБОДНА | — | — |\n`)
+}
 
 function pluginFixture(t, { enabled = true } = {}) {
   const dir = gitFixture(t)
@@ -1147,7 +1152,8 @@ test("plugin: kill-switch выключен — banner и напоминания 
 
 test("plugin: не запускает shell/процессы и не использует shell.env", () => {
   const src = readFileSync(PLUGIN, "utf8")
-  assert.doesNotMatch(src, /child_process|execFileSync|\bspawn\s*\(|shell\.env|protocol\.mjs["']?\s+(claim|finish|recover)\b/)
+  // Плагин печатает готовую команду в prompt, но не запускает процессы сам.
+  assert.doesNotMatch(src, /child_process|execFileSync|\bspawn\s*\(|shell\.env/)
 })
 
 /* ================================================ completed_early (решение 5) */
@@ -1525,18 +1531,21 @@ test("plugin: согласие только от пользователя, с о
 test("plugin: захват продлевается после перезапуска и во время автономной работы", (t) => {
   const dir = pluginFixture(t)
   if (!dir) return
-  assert.equal(run(dir, "claim", "1", "--as", "art", "--session", "old").code, 0)
-  const past = new Date(Date.now() - P.CLAIM_TTL_MS - 60_000).toISOString()
+  assert.equal(run(dir, "claim", "1", "--as", "art", "--session", "fresh").code, 0)
+  const soon = new Date(Date.now() + 1000).toISOString()
+  const pastHb = new Date(Date.now() - 60_000).toISOString()
   const p = path.join(dir, "workflow/claims/1.json")
   const claim = JSON.parse(readFileSync(p, "utf8"))
-  claim.expiresAt = past
+  claim.expiresAt = soon
+  claim.heartbeatAt = pastHb
   writeFileSync(p, JSON.stringify(claim, null, 2) + "\n")
   return (async () => {
     const { hooks, dispose } = await pluginSetup(dir) // новый экземпляр: внутренней памяти нет
     hooks.prompt[0]({ sessionID: "fresh", prompt: { text: "привет" } })
     let now = JSON.parse(readFileSync(p, "utf8"))
     assert.ok(Date.parse(now.expiresAt) > Date.now(), "продление после перезапуска")
-    now.expiresAt = past
+    now.expiresAt = soon
+    now.heartbeatAt = pastHb
     writeFileSync(p, JSON.stringify(now, null, 2) + "\n")
     hooks["execute.before"][0]({ sessionID: "fresh", tool: "shell", input: { command: "node build.js" } })
     now = JSON.parse(readFileSync(p, "utf8"))
@@ -1544,4 +1553,219 @@ test("plugin: захват продлевается после перезапу�
     assert.equal(now.owner, "art")
     await dispose()
   })()
+})
+
+/* ============================== последовательные чаты: владельцы захватов */
+
+test("сценарий A: новый чат не продлевает захват предыдущего чата", async (t) => {
+  const dir = pluginFixture(t)
+  if (!dir) return
+  addTask(dir, 5, "Задача №5 чата A")
+  addTask(dir, 6, "Задача №6 чата B")
+  assert.equal(run(dir, "claim", "5", "--as", "A", "--session", "chat-A").code, 0)
+  const p = "workflow/claims/5.json"
+  const before = read(dir, p)
+  const { hooks, dispose } = await pluginSetup(dir)
+  hooks.prompt[0]({ sessionID: "chat-B", prompt: { text: "привет" } })
+  hooks["execute.before"][0]({ sessionID: "chat-B", tool: "shell", input: { command: "node build.js" } })
+  assert.equal(read(dir, p), before, "чужой захват не изменён")
+  const mod = await pluginModule()
+  assert.deepEqual(mod.foreignClaimTasks(dir, "chat-B"), [5])
+  const notice = mod.recoveryNotice(dir, P, Date.now(), "chat-B")
+  assert.match(notice, /ТРЕБУЕТСЯ РЕШЕНИЕ: задача №5 — recover 5 --details/)
+  await dispose()
+})
+
+test("сценарий B: чат продлевает только свой захват", async (t) => {
+  const dir = pluginFixture(t)
+  if (!dir) return
+  assert.equal(run(dir, "claim", "1", "--as", "B", "--session", "chat-B").code, 0)
+  const p = "workflow/claims/1.json"
+  const old = JSON.parse(read(dir, p))
+  const soon = new Date(Date.now() + 1000).toISOString()
+  const past = new Date(Date.now() - 60_000).toISOString()
+  write(dir, p, JSON.stringify({ ...old, expiresAt: soon, heartbeatAt: past }) + "\n")
+  const { hooks, dispose } = await pluginSetup(dir)
+  hooks.prompt[0]({ sessionID: "chat-B", prompt: { text: "привет" } })
+  hooks["execute.before"][0]({ sessionID: "chat-B", tool: "shell", input: { command: "node build.js" } })
+  const now = JSON.parse(read(dir, p))
+  assert.ok(Date.parse(now.expiresAt) > Date.now())
+  assert.equal(now.owner, "B")
+  assert.equal(now.session, "chat-B")
+  await dispose()
+})
+
+test("сценарий C: Continue передаёт захват новому чату и сохраняется после checkpoint", (t) => {
+  const dir = gitFixture(t)
+  if (!dir) return
+  addTask(dir, 5, "Задача №5")
+  assert.equal(run(dir, "checkpoint", "5", "--next", "до прерывания").code, 0)
+  const started = run(dir, "recover", "5", "--continue", "--as", "A", "--session", "chat-A")
+  assert.equal(started.code, 0, started.text)
+  const transferred = run(dir, "recover", "5", "--continue", "--as", "B", "--session", "chat-B")
+  assert.equal(transferred.code, 0, transferred.text)
+  const claim = JSON.parse(read(dir, "workflow/claims/5.json"))
+  assert.equal(claim.owner, "B")
+  assert.equal(claim.session, "chat-B")
+  assert.equal(recoveryFile(dir, 5).owner, "B")
+  assert.equal(P.recoveryState(dir, 5), "claimed_working")
+  assert.equal(run(dir, "checkpoint", "5", "--next", "после Continue").code, 0)
+  assert.equal(run(dir, "checkpoint", "5", "--next", "ещё точка").code, 0)
+  assert.equal(P.recoveryState(dir, 5), "claimed_working")
+  assert.equal(run(dir, "finish", "5").code, 0)
+})
+
+test("сценарий D: после передачи старый чат не продлевает захват, новый — может", async (t) => {
+  const dir = pluginFixture(t)
+  if (!dir) return
+  addTask(dir, 5, "Задача №5")
+  assert.equal(run(dir, "claim", "5", "--as", "A", "--session", "chat-A").code, 0)
+  assert.equal(run(dir, "recover", "5", "--continue", "--as", "B", "--session", "chat-B").code, 0)
+  const p = "workflow/claims/5.json"
+  const before = read(dir, p)
+  const mod = await pluginModule()
+  mod.refreshClaims(dir, [5], "chat-A", Date.now(), P)
+  assert.equal(read(dir, p), before, "старый чат не продлил")
+  assert.doesNotMatch(read(dir, p), /chat-A/)
+  const old = JSON.parse(before)
+  write(dir, p, JSON.stringify({ ...old, expiresAt: new Date(Date.now() + 1000).toISOString() }) + "\n")
+  mod.refreshClaims(dir, [5], "chat-B", Date.now(), P)
+  assert.ok(Date.parse(JSON.parse(read(dir, p)).expiresAt) > Date.now(), "новый чат продлил")
+})
+
+test("сценарий E: отложенная задача не продлевается новым чатом", async (t) => {
+  const dir = pluginFixture(t)
+  if (!dir) return
+  addTask(dir, 5, "Задача №5")
+  assert.equal(run(dir, "claim", "5", "--as", "A", "--session", "chat-A").code, 0)
+  assert.equal(run(dir, "recover", "5", "--leave").code, 0)
+  const p = "workflow/claims/5.json"
+  const before = read(dir, p)
+  const { hooks, dispose } = await pluginSetup(dir)
+  hooks.prompt[0]({ sessionID: "chat-B", prompt: { text: "привет" } })
+  hooks["execute.before"][0]({ sessionID: "chat-B", tool: "shell", input: { command: "node build.js" } })
+  assert.equal(read(dir, p), before)
+  const mod = await pluginModule()
+  assert.match(mod.recoveryNotice(dir, P, Date.now(), "chat-B"), /ЗАДАЧА ОТЛОЖЕНА: №5/)
+  assert.equal(taskRow(dir, 5).statusWord, "В РАБОТЕ", "Отложить не меняет TASKS")
+  assert.equal(P.recoveryState(dir, 5), "left")
+  await dispose()
+})
+
+test("сценарий F: неполные и повреждённые захваты не продлеваются и не присваиваются", async (t) => {
+  const dir = pluginFixture(t)
+  if (!dir) return
+  addTask(dir, 5, "Задача №5")
+  mkdirSync(path.join(dir, "workflow/claims"), { recursive: true })
+  const mod = await pluginModule()
+  const base = { task: 5, owner: "A", session: "chat-A", takenAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 60_000).toISOString() }
+  const variants = [
+    JSON.stringify({ ...base, session: undefined }),
+    JSON.stringify({ ...base, owner: "" }),
+    JSON.stringify({ ...base, session: "unknown" }),
+    JSON.stringify({ ...base, expiresAt: "2026-01-01T00:00:00+03:00" }),
+    JSON.stringify({ ...base, task: 6 }),
+    "{",
+  ]
+  for (const raw of variants) {
+    write(dir, "workflow/claims/5.json", raw + "\n")
+    const before = read(dir, "workflow/claims/5.json")
+    mod.refreshClaims(dir, [5], "chat-B", Date.now(), P)
+    assert.equal(read(dir, "workflow/claims/5.json"), before)
+    assert.doesNotMatch(read(dir, "workflow/claims/5.json"), /chat-B/)
+  }
+  assert.deepEqual(mod.foreignClaimTasks(dir, "chat-B"), [])
+})
+
+test("полный сценарий A→B: выбор «Продолжить» без ручных owner и sessionID", async (t) => {
+  const dir = pluginFixture(t)
+  if (!dir) return
+  addTask(dir, 5, "Задача №5 чата A")
+  const started = run(dir, "recover", "5", "--continue", "--as", "A", "--session", "chat-A")
+  assert.equal(started.code, 0, started.text)
+  const claimPath = "workflow/claims/5.json"
+
+  const { hooks, dispose } = await pluginSetup(dir)
+  const system = []
+  hooks.context[0]({ sessionID: "chat-B", system })
+  assert.ok(system.some((s) => /ТРЕБУЕТСЯ РЕШЕНИЕ: задача №5/.test(s.text)), JSON.stringify(system))
+
+  // H: обычные действия чата B не продлевают чужой захват.
+  const beforePrompt = read(dir, claimPath)
+  const prompt = { sessionID: "chat-B", prompt: { text: "продолжить задачу 5" } }
+  hooks.prompt[0](prompt)
+  hooks["execute.before"][0]({ sessionID: "chat-B", tool: "shell", input: { command: "node build.js" } })
+  assert.equal(read(dir, claimPath), beforePrompt)
+
+  // B: пользователь выбирает «Продолжить» — готовая команда уже содержит owner/session.
+  const m = prompt.prompt.text.match(/node workflow\/tools\/protocol\.mjs recover 5 --continue --as (\S+) --session (\S+)/)
+  assert.ok(m, prompt.prompt.text)
+  assert.equal(m[1], "chat-B")
+  assert.equal(m[2], "chat-B")
+  assert.match(prompt.prompt.text, /Только после явного выбора пользователя/)
+
+  // Агент выполняет подсказанную команду — решение пользователя уже получено.
+  const transfer = run(dir, "recover", "5", "--continue", "--as", m[1], "--session", m[2])
+  assert.equal(transfer.code, 0, transfer.text)
+  assert.equal(JSON.parse(read(dir, claimPath)).owner, "chat-B")
+  assert.equal(JSON.parse(read(dir, claimPath)).session, "chat-B")
+  assert.equal(recoveryFile(dir, 5).owner, "chat-B")
+
+  // E: прежний чат больше не может обновить переданный захват.
+  const mod = await pluginModule()
+  const afterTransfer = read(dir, claimPath)
+  mod.refreshClaims(dir, [5], "chat-A", Date.now(), P)
+  assert.equal(read(dir, claimPath), afterTransfer)
+
+  // D: новые checkpoint не требуют повторного решения, задача завершается штатно.
+  assert.equal(run(dir, "checkpoint", "5", "--next", "после передачи").code, 0)
+  assert.equal(run(dir, "checkpoint", "5", "--next", "ещё точка").code, 0)
+  assert.equal(P.recoveryState(dir, 5), "claimed_working")
+  assert.equal(run(dir, "finish", "5").code, 0)
+  assert.equal(taskRow(dir, 5).statusWord, "ГОТОВА")
+
+  // F: задача больше не появляется в уведомлении Recovery.
+  assert.equal(mod.recoveryNotice(dir, P, Date.now(), "chat-B"), "")
+  assert.deepEqual(P.detectRecovery(dir), [])
+  await dispose()
+})
+
+test("ошибка передачи: без sessionID захват не передан, задача остаётся незавершённой", async (t) => {
+  const dir = pluginFixture(t)
+  if (!dir) return
+  addTask(dir, 5, "Задача №5")
+  assert.equal(run(dir, "recover", "5", "--continue", "--as", "A", "--session", "chat-A").code, 0)
+  const beforeClaim = read(dir, "workflow/claims/5.json")
+  const beforeRecovery = read(dir, "workflow/recovery/5.json")
+  const beforeTasks = read(dir, "workflow/TASKS.md")
+  const { hooks, dispose } = await pluginSetup(dir)
+  hooks.prompt[0]({ sessionID: "chat-B", prompt: { text: "продолжить" } })
+  const bad = run(dir, "recover", "5", "--continue", "--as", "B")
+  assert.equal(bad.code, 2, bad.text)
+  assert.match(bad.text, /--session/)
+  assert.equal(read(dir, "workflow/claims/5.json"), beforeClaim)
+  assert.equal(read(dir, "workflow/recovery/5.json"), beforeRecovery)
+  assert.equal(read(dir, "workflow/TASKS.md"), beforeTasks)
+  const mod = await pluginModule()
+  assert.match(mod.recoveryNotice(dir, P, Date.now(), "chat-B"), /ТРЕБУЕТСЯ РЕШЕНИЕ: задача №5/)
+  await dispose()
+})
+
+test("истёкший или потерянный claim после Continue требует нового решения", (t) => {
+  const dir = fixture(t)
+  assert.equal(run(dir, "recover", "1", "--continue", "--as", "A", "--session", "chat-A").code, 0)
+  assert.equal(P.recoveryState(dir, 1), "claimed_working")
+  const past = new Date(Date.now() - P.CLAIM_TTL_MS - 60_000).toISOString()
+  write(dir, "workflow/claims/1.json", JSON.stringify({
+    task: 1, owner: "A", session: "chat-A", takenAt: past, expiresAt: past,
+  }) + "\n")
+  assert.equal(P.recoveryState(dir, 1), "needs_decision")
+  const plain = run(dir, "claim", "1", "--as", "A")
+  assert.equal(plain.code, 2, plain.text)
+  assert.match(plain.text, /ТРЕБУЕТСЯ РЕШЕНИЕ/)
+  const details = run(dir, "recover", "1", "--details")
+  assert.match(details.text, /Состояние: needs_decision/)
+  const again = run(dir, "recover", "1", "--continue", "--as", "A", "--session", "chat-B")
+  assert.equal(again.code, 0, again.text)
+  assert.equal(P.recoveryState(dir, 1), "claimed_working")
 })

@@ -447,6 +447,31 @@ export function listClaims(root, now = Date.now()) {
   return out.sort((a, b) => a.task - b.task)
 }
 
+/**
+ * Продлить захват может только его владелец с тем же sessionID. Всё проверяется
+ * повторно под блокировкой — чужие и неполные записи остаются без изменений.
+ */
+export function refreshOwnedClaim(root, task, owner, sessionID, now = Date.now()) {
+  if (!Number.isInteger(task) || task < 1) return false
+  if (!owner || typeof owner !== "string") return false
+  if (!sessionID || typeof sessionID !== "string") return false
+  return withLock(root, () => {
+    const p = rel(root, `workflow/claims/${task}.json`)
+    const info = readJson(p)
+    if (!info || info.task !== task) return false
+    if (info.owner !== owner || !info.session || info.session !== sessionID) return false
+    const exp = Date.parse(info.expiresAt)
+    const hb = Date.parse(info.heartbeatAt || info.takenAt)
+    if (!Number.isFinite(exp) || exp <= now || !Number.isFinite(hb)) return false
+    writeJson(p, {
+      ...info,
+      heartbeatAt: nowIso(new Date(now)),
+      expiresAt: nowIso(new Date(now + CLAIM_TTL_MS)),
+    })
+    return true
+  })
+}
+
 /* -------------------------------------------------------------- sessions */
 
 export function listSessions(root, now = Date.now()) {
@@ -1279,9 +1304,11 @@ export function recoveryState(root, task, now = Date.now()) {
   const points = listTaskCheckpoints(root, task)
   const cp = points.valid[0] || null
   const claim = listClaims(root, now).find((c) => c.task === task && c.active)
-  if (rec && rec.action === "continue" && rec.status === "consumed" && claim) {
-    const sameOwner = !rec.owner || rec.owner === claim.owner
-    if (sameOwner) return "claimed_working"
+  if (rec && rec.action === "continue" && rec.status === "consumed") {
+    // Право на работу живёт, пока захват у того же владельца. Потеря или смена
+    // владельца требует нового явного решения — иначе состояние выглядело как none.
+    if (!claim || (rec.owner && rec.owner !== claim.owner)) return "needs_decision"
+    return "claimed_working"
   }
   if (points.invalid.length || cp) return "needs_decision"
   return "none"
@@ -1554,15 +1581,26 @@ export function recoveryDetails(root, task) {
   const md = readText(rel(root, "workflow/TASKS.md"))
   const row = parseTasks(md).find((t) => t.num === task)
   if (!row) throw new ProtocolError(`задачи №${task} нет в workflow/TASKS.md`)
-  const state = recoveryState(root, task)
+  let state = recoveryState(root, task)
   const rec = readRecovery(root, task)
   const points = listTaskCheckpoints(root, task)
   const cp = points.valid[0] || null
+  const activeClaim = listClaims(root).find((c) => c.task === task && c.active)
+  const currentSession = process.env.PROTOCOL_SESSION
+  if (activeClaim && currentSession && activeClaim.session && activeClaim.session !== currentSession) {
+    state = "needs_decision" // захват другого чата: нужно явное решение пользователя
+  }
   const lines = [
     `ВОССТАНОВЛЕНИЕ №${task}`,
     `Задача: ${clip(row.title, 150)} · ${row.statusWord}`,
     `Состояние: ${state}${rec && rec.invalid ? " (решение повреждено: " + rec.error + ")" : ""}`,
   ]
+  if (activeClaim) {
+    lines.push(`Захват: «${activeClaim.owner}», сессия ${activeClaim.session || "?"}, истекает ${fmtClock(activeClaim.expiresAt)}`)
+    if (currentSession && activeClaim.session && activeClaim.session !== currentSession) {
+      lines.push("Захват принадлежит другому чату — продолжение только по явному решению пользователя.")
+    }
+  }
   if (rec && !rec.invalid) {
     lines.push(`Решение: ${rec.action} / ${rec.status} (${rec.decidedAt || "?"})`)
     if (rec.note) lines.push(`  заметка: ${clip(rec.note, 300)}`)
@@ -1664,19 +1702,35 @@ function cmdRecover(root, rest, opts = {}) {
       checkOpen()
       const rec = readRecovery(root, task)
       if (rec && rec.invalid) throw new ProtocolError(`решение по задаче №${task} повреждено: ${rec.error}`, 2)
-      const active = listClaims(root).some((c) => c.task === task && c.active)
-      if (active) {
-        throw new ProtocolError(`задача №${task}: уже есть активный захват — новое разрешение не нужно; сначала освободите его`, 2)
+      const active = listClaims(root).find((c) => c.task === task && c.active)
+      const nextOwner = opts.as || process.env.PROTOCOL_OWNER || "agent"
+      const explicitOwner = Boolean(opts.as || process.env.PROTOCOL_OWNER)
+      const explicitSession = Boolean(opts.session || process.env.PROTOCOL_SESSION)
+      const transfer = active && explicitOwner && explicitSession && active.owner !== nextOwner
+      if (active && !transfer) {
+        throw new ProtocolError(
+          `задача №${task}: уже есть активный захват и разрешение. ` +
+            `Для передачи другому чату укажите --as <владелец> --session <id чата>`,
+          2,
+        )
       }
       const cp = latestCheckpoint(root, task)
-      const claimed = claimLocked(root, task, { force: false, as: opts.as, session: opts.session, recoveryAuthorized: true })
+      // Явный Continue в новом чате передаёт захват новому владельцу с его sessionID.
+      const claimed = claimLocked(root, task, {
+        force: Boolean(active),
+        as: nextOwner,
+        session: opts.session || process.env.PROTOCOL_SESSION,
+        recoveryAuthorized: true,
+      })
       if (claimed.code !== 0) return claimed
       writeRecovery(root, task, {
         action: "continue",
         status: "consumed",
         checkpointId: cp ? cp.id : null,
-        owner: opts.as || process.env.PROTOCOL_OWNER || "agent",
-        note: "явное разрешение пользователя; действует, пока владелец задачи не сменился",
+        owner: nextOwner,
+        note: active
+          ? "задача передана новому владельцу по явному решению пользователя"
+          : "явное разрешение пользователя; действует, пока владелец задачи не сменился",
       })
       return {
         code: 0,
